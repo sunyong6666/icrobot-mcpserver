@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "icrobot-bluetooth": {
+    "icrobot-connect": {
       "command": "D:\\aaa\\icrobot-skill\\mcp-server\\.venv\\Scripts\\python.exe",
       "args": ["-m", "icrobot_mcp.server"]
     }

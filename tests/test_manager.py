@@ -199,7 +199,74 @@ async def test_status_detects_lost_connection_without_callback(manager, backend)
     device_id = await first_id(manager)
     await manager.connect_device(device_id)
     backend.clients[-1]._connected = False
+    verifying = (await manager.get_device_status(device_id))["device"]
+    assert verifying["state"] == "verifying" and not verifying["download_ready"]
+    assert (await manager.list_connections())["active_device_id"] == device_id
+    manager._verify_since -= manager.VERIFY_DELAY
     assert (await manager.get_device_status(device_id))["device"]["state"] == "disconnected"
+
+
+async def test_transient_negative_does_not_release_connection(manager, backend):
+    device_id = await first_id(manager)
+    initial = await manager.connect_device(device_id)
+    client = backend.clients[-1]
+    client._connected = False
+    listing = await manager.list_connections()
+    assert listing["active_device_id"] == device_id and listing["connected_count"] == 1
+    assert listing["devices"][0]["state"] == "verifying"
+    assert not listing["devices"][0]["download_ready"]
+    manager.serial_backend.discover = AsyncMock()
+    assert (await manager.connect_auto())["error"]["code"] == "CONNECTION_VERIFYING"
+    assert (await manager.download_program("pass"))["error"]["code"] == "CONNECTION_VERIFYING"
+    assert (await manager.recover_download(device_id, True))["error"]["code"] == "CONNECTION_VERIFYING"
+    manager.serial_backend.discover.assert_not_awaited()
+    client._connected = True
+    status = await manager.get_device_status(device_id)
+    assert status["instance_id"] == initial["instance_id"]
+    assert status["device"]["state"] == "connected" and status["device"]["download_ready"]
+    assert manager._clients[device_id] is client and (await manager.download_program("pass"))["ok"]
+
+
+async def test_explicit_disconnect_can_release_suspect_client(manager, backend):
+    device_id = await first_id(manager)
+    await manager.connect_device(device_id)
+    client = backend.clients[-1]
+    client._connected = False
+    client.disconnect = AsyncMock(wraps=client.disconnect)
+    assert (await manager.get_device_status(device_id))["device"]["state"] == "verifying"
+    manager._verify_since -= manager.VERIFY_DELAY
+    result = await manager.disconnect_device(device_id)
+    client.disconnect.assert_awaited_once()
+    assert result["ok"] and not result["already_disconnected"]
+    assert result["device"]["disconnect_reason"] == "user_requested"
+
+
+async def test_status_exception_is_not_confirmed_disconnect(manager, backend, monkeypatch):
+    device_id = await first_id(manager)
+    await manager.connect_device(device_id)
+    client = backend.clients[-1]
+
+    def unreadable(_client):
+        raise OSError("driver unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(client), "is_connected", property(unreadable))
+        for _ in range(3):
+            assert (await manager.get_device_status(device_id))["device"]["state"] == "verifying"
+    await client.disconnect()
+    assert (await manager.list_connections())["active_device_id"] is None
+
+
+async def test_empty_instance_has_new_identifier_not_original_state(manager):
+    device_id = await first_id(manager)
+    active = await manager.connect_device(device_id)
+    other = ConnectionManager(MockBackend())
+    listing = await other.list_connections()
+    assert not listing["devices"] and listing["instance_id"] != active["instance_id"]
+    status = await other.get_device_status(device_id)
+    assert status["instance_id"] == listing["instance_id"] and status["error"]["code"] == "UNKNOWN_DEVICE"
+    assert (await manager.list_connections())["active_device_id"] == device_id
+    await manager.close()
 
 
 async def test_old_callback_does_not_remove_new_connection(manager, backend):
