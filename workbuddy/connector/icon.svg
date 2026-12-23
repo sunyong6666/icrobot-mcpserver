@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>ICRobot Connect</title>
+  <path d="M32 24V11" fill="none" stroke="#1365d6" stroke-width="5" stroke-linecap="round"/>
+  <circle cx="32" cy="9" r="5" fill="#00bfa5"/>
+  <rect x="2" y="30" width="60" height="16" rx="6" fill="#00bfa5"/>
+  <rect x="7" y="17" width="50" height="41" rx="14" fill="#1365d6"/>
+  <rect x="12" y="22" width="40" height="29" rx="10" fill="#ffffff"/>
+  <path d="M23 32v5m18-5v5" stroke="#102e65" stroke-width="5" stroke-linecap="round"/>
+  <path d="M27 42q5 5 10 0" fill="none" stroke="#1365d6" stroke-width="3" stroke-linecap="round"/>
+</svg>

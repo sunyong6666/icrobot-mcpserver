@@ -14,7 +14,7 @@ from mcp.client.stdio import stdio_client
 from icrobot_mcp.bluetooth import TARGET_SERVICE_UUID
 
 
-@pytest.mark.parametrize("entrypoint", ["workbuddy", "inspector"])
+@pytest.mark.parametrize("entrypoint", ["python", "inspector"])
 async def test_stdio_round_trip(entrypoint):
     if entrypoint == "inspector":
         fastmcp = Path(sys.executable).with_name("fastmcp.exe" if sys.platform == "win32" else "fastmcp")
@@ -22,9 +22,6 @@ async def test_stdio_round_trip(entrypoint):
         params = StdioServerParameters(
             command=str(fastmcp), args=["run", f"{server_file}:mock_server", "--no-banner"])
     else:
-        config_file = Path(__file__).resolve().parents[1] / "workbuddy.mcp.json"
-        config = json.loads(config_file.read_text(encoding="utf-8"))
-        assert set(config["mcpServers"]) == {"icrobot-connect"}
         params = StdioServerParameters(
             command=sys.executable, args=["-m", "icrobot_mcp.server", "--mock"])
 

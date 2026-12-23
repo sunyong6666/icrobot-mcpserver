@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "icrobot-connect": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["--yes", "icrobot-connect@0.1.0"],
+      "runtime": { "type": "node", "version": ">=20" },
+      "timeout": 120000
+    }
+  }
+}

@@ -2,6 +2,8 @@
 
 MCP 服务和配套 Skill 均名为 `icrobot-connect`。同一个 stdio 服务管理 USB 串口与 BLE 蓝牙，同时只允许一台设备在线。两种连接分别实现扫描、连接及下载协议，共用连接记录、状态查询、断开和程序下载入口。
 
+**WorkBuddy 市场版（Windows x64）**：发布后，用户在 WorkBuddy 5.0.0 或更新版本中启用「ICRobot 机器人编程」即可，无需填写启动路径。开发者请看 [发布说明、启动流程图与打包命令](workbuddy/README.md)。只上传连接器 ZIP 不会发布服务程序。
+
 ## 怎么选择连接
 
 未指定目标或连接方式时，调用 `connect_auto({})`。它只连接，不下载：
@@ -12,16 +14,17 @@ MCP 服务和配套 Skill 均名为 `icrobot-connect`。同一个 stdio 服务�
 
 扫描报错、端口被占用、连接失败或模式切换失败，都不等于没扫到设备。此时停止并反馈，不自动换通道。指定了方式或设备时，请按下面的手动路径连接。VID、端口名、广播名称和 UUID 只用于筛选，不能证明设备身份。
 
-## 安装（Windows / PowerShell）
+## 本地源码开发（Windows / PowerShell）
 
 要求 `uv` 和 Python 3.11+。浏览器测试还需要 Node.js 和 `npx`。串口真机需要 USB 数据线和可用的串口驱动；蓝牙真机需要 BLE 适配器和设备广播，不支持经典蓝牙 SPP。
 
+在包含 `pyproject.toml` 的 `mcp-server` 目录执行：
+
 ```powershell
-cd D:\aaa\icrobot-skill\mcp-server
 uv sync
 ```
 
-`uv` 会按 `uv.lock` 同步 `.venv`（包括串口依赖 `pyserial`）。从旧版升级时，同步后重启 WorkBuddy 中的 MCP 并更新配套 Skill。移动项目后重新同步，并修改 WorkBuddy 配置里的绝对路径。
+`uv` 会按 `uv.lock` 同步开发环境 `.venv`（包括串口依赖 `pyserial`）。移动源码后需要重新同步并更新本地调试配置。市场版不依赖这个目录。
 
 ## 用 FastMCP 在浏览器测试
 
@@ -115,15 +118,15 @@ uv run fastmcp dev inspector .\server.py
 
 ## 接入 WorkBuddy
 
-在 MCP 管理中配置本地 stdio 服务。已有旧配置时，将原服务重命名为 `icrobot-connect` 并重启，不要重复添加：
+市场版读取 [mcp.json](workbuddy/connector/mcp.json) 并加载随包 Skill。先停用旧的独立 MCP 和 Skill，避免重复触发或抢占端口。首次启动需要联网获取指定版本的服务包。
+
+**仅限开发者从源码调试**：也可在 MCP 管理中配置本地 stdio 服务，使用下面的值：
 
 - 名称：`icrobot-connect`
-- 命令：`D:\aaa\icrobot-skill\mcp-server\.venv\Scripts\python.exe`
+- 命令：在项目目录用 PowerShell 执行 `(Resolve-Path .\.venv\Scripts\python.exe).Path`，填写输出的绝对路径。
 - 参数：`-m`、`icrobot_mcp.server`（两个独立参数）
 
-需要 JSON 配置时参考同目录的 `workbuddy.mcp.json`，按平台配置界面填写/合并；不要覆盖已有 MCP 服务。已安装的 Python 包不依赖 WorkBuddy 当前工作目录。
-
-配套 Skill 位于 `../skill/icrobot-connect/SKILL.md`。请导入整个 `icrobot-connect` 文件夹。若已安装旧版 Skill，请停用旧版，避免两者同时触发。Skill 只提供操作指引，MCP 服务仍需单独配置。本项目不会自动修改用户的 WorkBuddy 设置。
+源码调试时另行导入整个 `../skill/icrobot-connect` 文件夹。不要把本机路径写入市场版配置，也不要同时启用两个实例。
 
 可依次在对话中说：
 
@@ -167,7 +170,7 @@ MCP 服务显示在线，不等于硬件已连接。连接记录仅存于当前�
 uv run pytest -q
 ```
 
-测试使用模拟设备，覆盖两种协议及 WorkBuddy、Inspector 两个入口的 stdio MCP 调用，不连接真实硬件。
+测试使用模拟设备，覆盖两种协议、Python 模块和 Inspector 的 stdio MCP 调用，以及 WorkBuddy 打包配置。打包后的实际 `npx` 启动另用 [离线测试脚本](scripts/test_package.py) 验证，不连接真实硬件。
 
 WorkBuddy 模拟测试时在 MCP 启动参数末尾加入 `--mock`。正式连接时移除该参数；真机故障不会自动降级为模拟成功。
 

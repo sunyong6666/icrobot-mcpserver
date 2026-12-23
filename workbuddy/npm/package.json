@@ -1,0 +1,11 @@
+{
+  "name": "icrobot-connect",
+  "version": "0.1.0",
+  "description": "Local ICRobot USB serial and Bluetooth LE MCP server for Windows x64",
+  "license": "UNLICENSED",
+  "os": ["win32"],
+  "cpu": ["x64"],
+  "engines": { "node": ">=20" },
+  "bin": { "icrobot-connect": "launch.cjs" },
+  "files": ["launch.cjs", "bin/icrobot-connect.exe", "THIRD_PARTY_NOTICES.txt"]
+}

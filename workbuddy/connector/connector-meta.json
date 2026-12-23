@@ -1,0 +1,24 @@
+{
+  "name": "ICRobot 机器人编程",
+  "name_zh": "ICRobot 机器人编程",
+  "name_en": "ICRobot Connect",
+  "description": "在 Windows x64 上用自然语言编写机器人程序，通过 USB 串口或 BLE 蓝牙连接 ICRobot、查询连接状态并下载程序。",
+  "description_zh": "在 Windows x64 上用自然语言编写机器人程序，通过 USB 串口或 BLE 蓝牙连接 ICRobot、查询连接状态并下载程序。",
+  "description_en": "Create and upload ICRobot programs via USB or Bluetooth LE on Windows x64. Check connection status.",
+  "source": "icrobot-connect",
+  "type": "mcp",
+  "version": "0.1.0",
+  "minWorkbuddyVersion": "5.0.0",
+  "examples_zh": [
+    "查一下机器人现在是否连接，先不要扫描或下载。",
+    "自动连接机器人，优先使用 USB 串口。",
+    "写一个点阵屏显示爱心两秒后清屏的程序，先只看代码。",
+    "将尾灯变为蓝色的程序下载到 1 号坑位，允许覆盖原程序。"
+  ],
+  "examples_en": [
+    "Check whether my robot is connected without scanning or uploading.",
+    "Connect to my robot automatically, preferring USB serial.",
+    "Show me the code to display a heart for two seconds, then clear the screen. Do not upload it.",
+    "Upload a program that turns the tail light blue to slot 1, replacing its contents."
+  ]
+}
