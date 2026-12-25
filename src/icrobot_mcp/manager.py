@@ -4,7 +4,6 @@ import asyncio
 import logging
 import math
 import time
-from datetime import datetime, timezone
 from typing import Literal
 from uuid import uuid4
 
@@ -15,8 +14,8 @@ from .serial_transport import (
 )
 from .transfer import Channel, DownloadError, DownloadProgress, encode_program, validate_slot
 from .enums import (
-    BackendMode, ConnectionStage, ConnectionState, DeviceStatus, DisconnectReason,
-    DownloadStage, DownloadState, ErrorCode, Transport,
+    BackendMode, ConnectionStage, ConnectionState, DeviceStatus,
+    DownloadStage, ErrorCode, Transport,
 )
 from .schemas import (
     ConnectionsResult, ConnectResult, DeviceSnapshot, DisconnectResult, DownloadResult,
@@ -25,14 +24,6 @@ from .schemas import (
 
 
 logger = logging.getLogger(__name__)
-
-_DOWNLOAD_TIMEOUTS = (ErrorCode.DOWNLOAD_TIMEOUT, ErrorCode.DEVICE_DOWNLOAD_TIMEOUT)
-_STOP_PROMPT = "机器人还在运行程序吗？如果在运行，请先手动停止。请等待用户确认已停止或未运行并要求重试，再继续。"
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
 
 class ConnectionManager:
     """扫描、连接、下载和断开共用一把锁，状态查询无需等待下载完成。"""
@@ -57,8 +48,6 @@ class ConnectionManager:
         self._channel: Channel | None = None  # 只允许一台活动设备。
         self._closed = False
         self._verify_since: float | None = None
-        # 独立于临时扫描缓存，仅用于用户允许的原设备恢复。
-        self._target: Discovery | SerialPort | None = None
 
     def _error(self, code: ErrorCode, message: str, retryable: bool = False) -> ToolResult:
         return {
@@ -89,21 +78,10 @@ class ConnectionManager:
         code = ErrorCode.SCAN_FAILED if operation == "SCAN" else ErrorCode.CONNECT_FAILED
         return code, "蓝牙操作失败，请检查设备、适配器及其他连接程序。", True
 
-    def _transition(
-        self, device_id: str, state: ConnectionState, *, connected: bool,
-        reason: DisconnectReason | None = None,
-    ) -> None:
-        record = self._records[device_id]
-        if state != ConnectionState.VERIFYING:
+    def _set_state(self, device_id: str, state: ConnectionState) -> None:
+        self._records[device_id]["state"] = state
+        if state != ConnectionState.BUSY:
             self._verify_since = None
-        if state == ConnectionState.DISCONNECTED:
-            self._target = None
-            record["download_mode_sent"] = False
-        if record["state"] != state or record["disconnect_reason"] != reason:
-            record["state_changed_at"] = _now()
-            logger.info("连接变化 instance=%s device=%s %s -> %s reason=%s at=%s",
-                        self.instance_id, device_id, record["state"], state, reason, record["state_changed_at"])
-        record.update(state=state, connected=connected, disconnect_reason=reason)
 
     def _connection_lost(self, device_id: str, client: Client | SerialClient) -> None:
         # 只清理当前连接，防止重连后旧客户端的延迟回调影响新下载。
@@ -113,13 +91,12 @@ class ConnectionManager:
             self._channel.connection_lost()
             self._channel = None
         del self._clients[device_id]
-        self._transition(device_id, ConnectionState.DISCONNECTED, connected=False,
-                         reason=DisconnectReason.CONNECTION_LOST)
+        self._set_state(device_id, ConnectionState.DISCONNECTED)
 
     def _refresh(self) -> None:
         for device_id, client in list(self._clients.items()):
             record = self._records[device_id]
-            if record["state"] in (ConnectionState.CONNECTING, ConnectionState.DISCONNECT_FAILED):
+            if self._channel is None:
                 continue
             if record["transport"] == Transport.SERIAL:
                 if not client.is_connected:
@@ -133,34 +110,22 @@ class ConnectionManager:
             except Exception:
                 online = None
             if online:
-                if record["state"] == ConnectionState.VERIFYING:
-                    self._transition(device_id, ConnectionState.CONNECTED, connected=True)
+                if record["state"] == ConnectionState.BUSY:
+                    self._set_state(device_id, ConnectionState.CONNECTED)
             elif online is None:
                 self._verify_since = None
-                self._transition(device_id, ConnectionState.VERIFYING, connected=True)
+                self._set_state(device_id, ConnectionState.BUSY)
             elif self._verify_since is None:
                 self._verify_since = time.monotonic()
-                self._transition(device_id, ConnectionState.VERIFYING, connected=True)
+                self._set_state(device_id, ConnectionState.BUSY)
             elif time.monotonic() - self._verify_since >= self.VERIFY_DELAY:
                 self._connection_lost(device_id, client)
 
-    def _snapshot(self, device_id: str) -> DeviceSnapshot:
-        record = self._records[device_id].copy()
-        # 串口打开不等于文件模式就绪；下载中、下载失败和断开中都不能重新写入。
-        record["download_ready"] = (
-            record["connected"] and record["state"] == ConnectionState.CONNECTED
-            and record["download_state"] in (DownloadState.IDLE, DownloadState.SUCCEEDED)
-            and self._channel is not None and device_id in self._clients
-        )
-        record["recovery_required"] = record["connected"] and record["download_state"] == DownloadState.FAILED
-        if record["transport"] == Transport.SERIAL:
-            channel = self._channel
-            record["serial_reopen_ready"] = False
-            if (record["state"] == ConnectionState.CONNECTED and record["recovery_required"]
-                    and isinstance(channel, SerialDownloadChannel) and isinstance(self._target, SerialPort)):
-                record["serial_retry_ready"] = not channel.needs_reopen
-                record["serial_reopen_ready"] = channel.needs_reopen
-        return record
+    def _snapshot(self, device_id: str, *, querying: bool = False) -> DeviceSnapshot:
+        device = self._records[device_id].copy()
+        if querying and self._lock.locked() and device_id in self._clients:
+            device["state"] = ConnectionState.BUSY
+        return device
 
     async def scan_devices(self, timeout: float = 5.0, name_contains: str | None = None) -> ScanResult:
         """仅缓存本次扫描中服务 UUID 和可选名称条件都匹配的设备。"""
@@ -308,27 +273,13 @@ class ConnectionManager:
 
     def _reuse(self, device_id: str) -> ConnectResult:
         record = self._snapshot(device_id)
-        if record["download_ready"]:
-            return ConnectResult(mode=self.backend.mode, instance_id=self.instance_id, ok=True, already_connected=True, device=record)
-        code, message = self._blocked(record)
-        return ConnectResult(**self._error(code, message), device=record)
-
-    @staticmethod
-    def _blocked(record: DeviceSnapshot) -> tuple[ErrorCode, str]:
-        if record["state"] == ConnectionState.VERIFYING:
-            return ErrorCode.CONNECTION_VERIFYING, "蓝牙连接待核实，请稍后复查本设备，不要重新扫描。"
-        if record["state"] == ConnectionState.CONNECTED and record["recovery_required"]:
-            if record["serial_retry_ready"]:
-                return ErrorCode.RECOVERY_REQUIRED, "串口仍打开。再次要求下载时可直接调用 download_program，服务会先恢复文件模式。"
-            if record["transport"] == Transport.SERIAL:
-                return ErrorCode.DISCONNECT_REQUIRED, "串口仍打开，无法确认回执归属。可授权服务重新打开原串口，无需拔插数据线。"
-            if record["last_download_error"] in _DOWNLOAD_TIMEOUTS:
-                return ErrorCode.RECOVERY_REQUIRED, "上次蓝牙下载超时，蓝牙仍在线。" + _STOP_PROMPT
-            return ErrorCode.RECOVERY_REQUIRED, "蓝牙仍在线，等待用户要求恢复或重新下载。"
-        return ErrorCode.DISCONNECT_REQUIRED, "请先断开此设备再重新连接。"
+        if record["state"] != ConnectionState.CONNECTED:
+            return ConnectResult(**self._error(ErrorCode.BUSY, "设备忙，请稍后重试。", True), device=record)
+        return ConnectResult(mode=self.backend.mode, instance_id=self.instance_id, ok=True,
+                             already_connected=True, device=record)
 
     async def _connect(
-        self, device_id: str, transport: Transport, timeout: float, *, original: Discovery | SerialPort | None = None,
+        self, device_id: str, transport: Transport, timeout: float,
     ) -> ConnectResult:
         """调用者持锁。连接时选定一次协议通道，下载阶段不再重新选择设备。"""
         if self._closed:
@@ -340,23 +291,13 @@ class ConnectionManager:
             return ConnectResult(**self._error(
                 ErrorCode.CONNECTION_LIMIT, "串口和蓝牙共用一个连接名额；请先断开当前设备。"))
         serial = transport == Transport.SERIAL
-        if original is not None:
-            # 只连接刚刚断开的原目标。串口驱动打开前还会复核原端口、VID、PID 和序列号。
-            assert serial == isinstance(original, SerialPort) and original.device_id == device_id
-            entry = (original, time.monotonic())
-        else:
-            entry = (self._serial_cache if serial else self._cache).get(device_id)
+        entry = (self._serial_cache if serial else self._cache).get(device_id)
         if entry is None or time.monotonic() - entry[1] > self.CACHE_TTL:
             return ConnectResult(**self._error(
                 ErrorCode.SCAN_REQUIRED, "设备不在有效扫描列表中，请重新扫描并选择。", True))
         device = entry[0]
         self._records[device_id] = DeviceSnapshot(
-            device_id=device_id, name=device.name, transport=transport,
-            state=ConnectionState.CONNECTING, state_changed_at=_now(), connected=False, download_ready=False,
-            recovery_required=False, serial_retry_ready=False, last_download_error=None, last_download_stage=None,
-            protocol_verified=False, disconnect_reason=None,
-            download_mode_sent=False, download_state=DownloadState.IDLE,
-        )
+            device_id=device_id, transport=transport, state=ConnectionState.BUSY)
 
         def disconnected(client: Client | SerialClient) -> None:
             self._connection_lost(device_id, client)
@@ -379,12 +320,10 @@ class ConnectionManager:
                 if not client.is_connected or self._clients.get(device_id) is not client:
                     raise ConnectionError("切换下载模式时连接已断开。")
             self._channel = channel
-            self._target = device
             if isinstance(channel, SerialDownloadChannel):
                 message = ("串口已连接，收到持续上报，可尝试下载。"
                            if channel.mode_via_telemetry else "串口已连接，设备已确认文件下载模式。")
-            self._records[device_id]["download_mode_sent"] = True
-            self._transition(device_id, ConnectionState.CONNECTED, connected=True)
+            self._set_state(device_id, ConnectionState.CONNECTED)
             return ConnectResult(
                 mode=self.backend.mode, instance_id=self.instance_id, ok=True, already_connected=False,
                 device=self._snapshot(device_id), message=message)
@@ -394,9 +333,7 @@ class ConnectionManager:
                 self._clients.pop(device_id, None)
             elif client is not None:
                 self._clients[device_id] = client
-            self._transition(
-                device_id, ConnectionState.DISCONNECTED if cleaned else ConnectionState.DISCONNECT_FAILED,
-                connected=not cleaned, reason=DisconnectReason.CONNECT_FAILED)
+            self._set_state(device_id, ConnectionState.DISCONNECTED if cleaned else ConnectionState.BUSY)
             if isinstance(exc, asyncio.CancelledError):
                 raise
             error = self._serial_error(exc, "CONNECT") if serial else self._classify(exc, "CONNECT")
@@ -444,197 +381,47 @@ class ConnectionManager:
             if expected_device_id is not None and expected_device_id != device_id:
                 return DownloadResult(**self._error(
                     ErrorCode.TARGET_MISMATCH, "当前连接已变化，未写入程序。请重新核对目标设备。"))
-            record = self._records[device_id]
+            transport = self._records[device_id]["transport"]
             channel = self._channel
-            snapshot = self._snapshot(device_id)
-            if snapshot.get("serial_reopen_ready") and expected_device_id == device_id:
-                # 仅在下一次明确指定原设备的下载中重开一次。此时还未发送本次脚本。
-                assert isinstance(self._target, SerialPort)
-                deadline = time.monotonic() + timeout
-                record["download_state"] = DownloadState.RECOVERING
-                try:
-                    async with asyncio.timeout(timeout):
-                        opened = await self._reopen_original(device_id, self._target, min(timeout, 5.0))
-                except TimeoutError:
-                    opened = ConnectResult(**self._error(ErrorCode.DOWNLOAD_TIMEOUT, "重开原串口超时。"))
-                finally:
-                    record["download_state"] = DownloadState.FAILED
-                timeout = deadline - time.monotonic()
-                if not opened["ok"] or timeout <= 0:
-                    error = opened.get("error")
-                    return DownloadResult(
-                        **self._error(error["code"] if error else ErrorCode.DOWNLOAD_TIMEOUT,
-                                      error["message"] if error else "重开原串口超时，本次未上传。"),
-                        device_id=device_id, slot=slot,
-                        device=self._snapshot(device_id), transport=Transport.SERIAL, bytes_sent=0,
-                        packets_sent=0, stage=DownloadStage.DOWNLOAD_MODE, device_status=None)
-                # 重开替换了记录、客户端及通道，绝不沿用旧对象。
-                record = self._records[device_id]
-                channel = self._channel
-                snapshot = self._snapshot(device_id)
-            if channel is None or not (snapshot["download_ready"] or snapshot["serial_retry_ready"]):
-                return DownloadResult(**self._error(*self._blocked(snapshot)), device=snapshot)
+            if channel is None or self._records[device_id]["state"] != ConnectionState.CONNECTED:
+                return DownloadResult(**self._error(ErrorCode.BUSY, "设备忙，请稍后重试。", True),
+                                      device=self._snapshot(device_id))
 
             progress = DownloadProgress()
             try:
-                # 总截止时间覆盖所有写入与回执，不能因某一包成功而重置。
                 async with asyncio.timeout(timeout):
-                    if snapshot["serial_retry_ready"]:
-                        # 这是新的下载请求，不是失败时自动重放。全程持锁，目标不变。
-                        progress.stage = DownloadStage.DOWNLOAD_MODE
-                        record["download_state"] = DownloadState.RECOVERING
-                        assert isinstance(channel, SerialDownloadChannel)
-                        async with asyncio.timeout(5.0):
-                            recovered = await channel.recover(new_download=True)
-                        if not recovered or self._channel is not channel:
-                            raise DownloadError(ErrorCode.DISCONNECT_REQUIRED, "原串口下载通道未就绪。")
-                    record["download_state"] = DownloadState.DOWNLOADING
                     await channel.upload(data, slot, progress)
-                record.update(download_state=DownloadState.SUCCEEDED, protocol_verified=True,
-                              last_download_error=None, last_download_stage=None)
                 return DownloadResult(
-                    mode=self.backend.mode, instance_id=self.instance_id, ok=True, device_id=device_id, slot=slot,
-                    transport=record["transport"], bytes_sent=progress.bytes_sent,
-                    packets_sent=progress.packets_sent,
+                    mode=self.backend.mode, instance_id=self.instance_id, ok=True, device_id=device_id,
+                    slot=slot, transport=transport, bytes_sent=progress.bytes_sent, packets_sent=progress.packets_sent,
                     device=self._snapshot(device_id), device_status=DeviceStatus.SUCCESS,
                     message="设备已确认程序下载成功。")
-            except (Exception, asyncio.CancelledError) as exc:
-                # 上传失败不等于物理断线。保留通道核对迟到回执，恢复前禁止再次上传。
-                record["download_state"] = DownloadState.FAILED
+            except Exception as exc:
                 self._refresh()
-                if isinstance(exc, asyncio.CancelledError):
-                    error = DownloadError(ErrorCode.DOWNLOAD_CANCELLED, "下载请求被取消，设备写入结果未知。")
+                if isinstance(exc, DownloadError):
+                    failure = exc
                 elif device_id not in self._clients:
-                    error = DownloadError(ErrorCode.CONNECTION_LOST, "下载时连接已断开。")
-                elif isinstance(exc, DownloadError):
-                    error = exc
-                    if exc.code == ErrorCode.DOWNLOAD_INTERRUPTED and record["state"] == ConnectionState.VERIFYING:
-                        error = DownloadError(ErrorCode.CONNECTION_VERIFYING, "下载中断，蓝牙连接待核实。")
+                    failure = DownloadError(ErrorCode.CONNECTION_LOST, "设备连接已断开。")
                 elif isinstance(exc, TimeoutError):
-                    error = DownloadError(ErrorCode.DOWNLOAD_TIMEOUT, "本机等待写入或设备回执超时。")
+                    failure = DownloadError(ErrorCode.DOWNLOAD_TIMEOUT, "等待设备确认超时。")
                 else:
-                    error = DownloadError(ErrorCode.DOWNLOAD_WRITE_FAILED, "向设备写入命令失败。")
-                record.update(last_download_error=error.code, last_download_stage=progress.stage)
-                logger.warning("下载中断 instance=%s device=%s state=%s stage=%s code=%s bytes=%d",
-                               self.instance_id, device_id, record["state"], progress.stage,
-                               error.code, progress.bytes_sent)
-                if isinstance(exc, asyncio.CancelledError):
-                    raise
-                snapshot = self._snapshot(device_id)
-                message = str(error)
-                if progress.stage == DownloadStage.DOWNLOAD_MODE:
-                    message += "本次未上传程序。"
-                elif progress.stage == DownloadStage.UPLOAD:
-                    message += "写入结果未确认。"
-                if snapshot["state"] == ConnectionState.CONNECTED:
-                    message += "串口仍打开。" if record["transport"] == Transport.SERIAL else "蓝牙仍在线。"
-                    if record["transport"] == Transport.SERIAL and progress.stage == DownloadStage.DOWNLOAD_MODE:
-                        if error.code == ErrorCode.DOWNLOAD_TIMEOUT:
-                            message += "请检查 USB 连接后重试。"
-                    elif record["transport"] == Transport.SERIAL and error.code == ErrorCode.INVALID_STATUS:
-                        if progress.stage == DownloadStage.UPLOAD:
-                            message += "请先核对目标坑位，已写入则无需重发。"
-                    elif snapshot["serial_retry_ready"]:
-                        message += "若设备正在运行程序，请手动停止，再直接要求重新下载。"
-                    elif record["transport"] == Transport.SERIAL:
-                        message += "若设备正在运行程序，请手动停止。再次指定原设备下载时会重开原串口。"
-                    elif error.code in _DOWNLOAD_TIMEOUTS:
-                        message += ("程序正文尚未发送。" if progress.stage == DownloadStage.START
-                                    else "写入结果未确认，请先核对目标坑位。")
-                        message += _STOP_PROMPT
-                    else:
-                        message += "若设备正在运行程序，请手动停止，再要求恢复下载。"
+                    failure = DownloadError(ErrorCode.DOWNLOAD_WRITE_FAILED, "向设备写入命令失败。")
+                message = str(failure)
+                if failure.code in (ErrorCode.DOWNLOAD_TIMEOUT, ErrorCode.INVALID_STATUS,
+                                    ErrorCode.DEVICE_DOWNLOAD_TIMEOUT):
+                    message = "下载失败，未收到有效确认。若机器人正在运行程序，请先手动停止。"
                 result = DownloadResult(
-                    **self._error(error.code, message), device_id=device_id, slot=slot,
-                    device=snapshot, transport=record["transport"], bytes_sent=progress.bytes_sent,
-                    packets_sent=progress.packets_sent, stage=progress.stage,
-                    device_status=error.status, reconnect_required=bool(snapshot.get("serial_reopen_ready")) or not (
-                        self._channel is channel and channel.can_attempt_recovery))
-                if isinstance(error, SerialReplyError):
-                    result["serial_reply_diagnostic"] = error.diagnostic
+                    **self._error(failure.code, message, True), device_id=device_id, slot=slot,
+                    device=self._snapshot(device_id), transport=transport, bytes_sent=progress.bytes_sent,
+                    packets_sent=progress.packets_sent, stage=progress.stage, device_status=failure.status)
+                if isinstance(exc, SerialReplyError):
+                    result["serial_reply_diagnostic"] = exc.diagnostic
                 elif (isinstance(channel, SerialDownloadChannel) and progress.stage == DownloadStage.UPLOAD
-                      and error.code == ErrorCode.DOWNLOAD_TIMEOUT):
+                      and failure.code == ErrorCode.DOWNLOAD_TIMEOUT):
                     diagnostic = channel.upload_timeout_diagnostic
                     if diagnostic is not None:
                         result["serial_reply_diagnostic"] = diagnostic
                 return result
-
-    async def recover_download(
-        self, device_id: str, allow_reconnect: bool = False, *, program_stopped_confirmed: bool = False,
-    ) -> ConnectResult:
-        """只恢复原设备的串口或 BLE 下载通道，不改选设备，不保存或重放程序。"""
-        if not isinstance(device_id, str) or not device_id or type(allow_reconnect) is not bool:
-            return ConnectResult(**self._error(ErrorCode.INVALID_ARGUMENT, "需要设备 ID 和布尔类型的重连许可。"))
-        if type(program_stopped_confirmed) is not bool:
-            return ConnectResult(**self._error(ErrorCode.INVALID_ARGUMENT, "停止确认必须为布尔值。"))
-        if self._lock.locked():
-            return ConnectResult(**self._error(ErrorCode.BUSY, "其他设备操作进行中，未开始恢复。"))
-        async with self._lock:
-            if self._closed:
-                return ConnectResult(**self._error(ErrorCode.SERVER_CLOSED, "服务正在关闭。"))
-            self._refresh()
-            if not self._clients:
-                return ConnectResult(**self._error(ErrorCode.NOT_CONNECTED, "本实例没有可恢复的活动连接。"))
-            if device_id not in self._clients:
-                return ConnectResult(**self._error(ErrorCode.TARGET_MISMATCH, "当前连接不是原设备，未操作。"))
-            record = self._records[device_id]
-            if record["state"] != ConnectionState.CONNECTED or record["download_state"] != DownloadState.FAILED:
-                return self._reuse(device_id)
-
-            # 重连许可不能代替用户对本次超时的答复；确认只用于本次调用。
-            if (record["transport"] == Transport.BLE and record["last_download_error"] in _DOWNLOAD_TIMEOUTS
-                    and not program_stopped_confirmed):
-                return ConnectResult(**self._error(ErrorCode.STOP_CONFIRMATION_REQUIRED, _STOP_PROMPT),
-                                     device=self._snapshot(device_id))
-
-            channel = self._channel
-            original = self._target
-            transport = record["transport"]
-            recovered = False
-            record["download_state"] = DownloadState.RECOVERING
-            try:
-                if channel is not None and channel.can_attempt_recovery:
-                    async with asyncio.timeout(5.0):
-                        recovered = await channel.recover()
-            except Exception as exc:
-                logger.warning("下载通道恢复失败 instance=%s device=%s error=%s",
-                               self.instance_id, device_id, type(exc).__name__)
-            finally:
-                record["download_state"] = DownloadState.FAILED
-                self._refresh()
-            if record["state"] == ConnectionState.DISCONNECTED:
-                return ConnectResult(**self._error(ErrorCode.CONNECTION_LOST, "恢复下载通道时连接已断开。"),
-                                     device=self._snapshot(device_id))
-            if record["state"] != ConnectionState.CONNECTED:
-                return self._reuse(device_id)
-            if recovered and channel is self._channel:
-                record.update(download_state=DownloadState.IDLE)
-                logger.info("原连接恢复下载通道 instance=%s device=%s", self.instance_id, device_id)
-                message = ("原串口下载通道已就绪，未发送程序。" if transport == Transport.SERIAL
-                           else "原蓝牙下载通道已就绪，未重新切换模式或发送程序。")
-                return ConnectResult(mode=self.backend.mode, instance_id=self.instance_id, ok=True,
-                                     already_connected=True, device=self._snapshot(device_id), message=message)
-            if not allow_reconnect or original is None:
-                return ConnectResult(**self._error(
-                    ErrorCode.DISCONNECT_REQUIRED, "无法安全复用下载通道，原连接仍保留。请确认是否允许重连原设备。"),
-                    device=self._snapshot(device_id))
-            return await self._reopen_original(device_id, original, 15.0)
-
-    async def _reopen_original(
-        self, device_id: str, original: Discovery | SerialPort, timeout: float,
-    ) -> ConnectResult:
-        """调用者持锁，使用原设备信息而非最近扫描缓存。"""
-        transport = self._records[device_id]["transport"]
-        try:
-            disconnected = await self._disconnect(device_id)
-        except asyncio.CancelledError:
-            if isinstance(original, SerialPort) and device_id in self._clients:
-                self._transition(device_id, ConnectionState.DISCONNECT_FAILED, connected=True)
-            raise
-        if not disconnected["ok"]:
-            return ConnectResult(**self._error(ErrorCode.DISCONNECT_FAILED, "未确认旧连接已断开，未尝试重连。"),
-                                 device=self._snapshot(device_id))
-        return await self._connect(device_id, transport, timeout, original=original)
 
     async def disconnect_device(self, device_id: str) -> DisconnectResult:
         async with self._lock:
@@ -649,34 +436,33 @@ class ConnectionManager:
             return DisconnectResult(mode=self.backend.mode, instance_id=self.instance_id,
                                     ok=True, already_disconnected=True, device=self._snapshot(device_id))
         self._channel = None
+        self._set_state(device_id, ConnectionState.BUSY)
         cleaned = await self._cleanup(client)
         if not cleaned and self._clients.get(device_id) is client:
-            self._transition(device_id, ConnectionState.DISCONNECT_FAILED, connected=True)
+            self._set_state(device_id, ConnectionState.BUSY)
             return DisconnectResult(
                 **self._error(ErrorCode.DISCONNECT_FAILED, "无法确认断开，仍保留连接句柄，请重试。", True),
                 device=self._snapshot(device_id))
         self._clients.pop(device_id, None)
-        self._transition(device_id, ConnectionState.DISCONNECTED, connected=False,
-                         reason=DisconnectReason.USER_REQUESTED)
+        self._set_state(device_id, ConnectionState.DISCONNECTED)
         return DisconnectResult(mode=self.backend.mode, instance_id=self.instance_id,
                                 ok=True, already_disconnected=False, device=self._snapshot(device_id))
 
     async def get_device_status(self, device_id: str) -> StatusResult:
-        # 读取期间不挂起协程，在连接尚未完成时也能看到 connecting 状态。
+        # 读取期间不挂起协程，在连接尚未完成时也能看到 busy 状态。
         self._refresh()
         if device_id not in self._records:
             return StatusResult(**self._error(ErrorCode.UNKNOWN_DEVICE, "本实例没有此设备的连接记录，无法判断设备是否离线。"))
-        return StatusResult(mode=self.backend.mode, instance_id=self.instance_id, ok=True, device=self._snapshot(device_id))
+        return StatusResult(mode=self.backend.mode, instance_id=self.instance_id, ok=True, device=self._snapshot(device_id, querying=True))
 
     async def list_connections(self) -> ConnectionsResult:
         self._refresh()
-        # connecting 时即使系统已打开串口，握手完成前也没有可用活动设备。
-        active = next((r for r in self._records.values() if r["connected"]), None)
+        device_id = next(iter(self._clients), None)
+        current = self._snapshot(device_id, querying=True) if device_id else None
         return ConnectionsResult(
-            active_device_id=active["device_id"] if active else None,
-            active_transport=active["transport"] if active else None,
-            mode=self.backend.mode, instance_id=self.instance_id, ok=True, devices=[self._snapshot(key) for key in self._records],
-            connected_count=int(active is not None), max_connections=1)
+            mode=self.backend.mode, instance_id=self.instance_id, ok=True,
+            device_id=device_id, transport=current["transport"] if current else None,
+            state=current["state"] if current else ConnectionState.DISCONNECTED)
 
     async def close(self) -> None:
         async with self._lock:
@@ -685,8 +471,7 @@ class ConnectionManager:
             for device_id, client in list(self._clients.items()):
                 if await self._cleanup(client) or device_id not in self._clients:
                     self._clients.pop(device_id, None)
-                    self._transition(device_id, ConnectionState.DISCONNECTED, connected=False,
-                                     reason=DisconnectReason.SERVER_SHUTDOWN)
+                    self._set_state(device_id, ConnectionState.DISCONNECTED)
                 else:
-                    self._transition(device_id, ConnectionState.DISCONNECT_FAILED, connected=True)
+                    self._set_state(device_id, ConnectionState.BUSY)
                     logger.warning("服务关闭时未能确认设备连接已断开。")

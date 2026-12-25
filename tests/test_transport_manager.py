@@ -36,14 +36,14 @@ async def test_serial_filter_cache_and_single_connection(manager):
     }
     ble = (await manager.scan_devices())["devices"][0]["device_id"]
     assert (await manager.connect_serial("COM2"))["error"]["code"] == "SCAN_REQUIRED"
-    assert (await manager.connect_serial("COM3"))["device"]["download_ready"]
+    assert (await manager.connect_serial("COM3"))["device"]["state"] == "connected"
     assert (await manager.connect_serial("COM3"))["already_connected"]
     assert (await manager.connect_device(ble))["error"]["code"] == "CONNECTION_LIMIT"
     assert (await manager.list_serial_ports())["devices"][0]["connected"]
     assert (await manager.disconnect_device(port.device_id))["ok"]
     assert (await manager.connect_device(ble))["ok"]
     assert (await manager.connect_serial("COM3"))["error"]["code"] == "CONNECTION_LIMIT"
-    assert (await manager.list_connections())["active_transport"] == "ble"
+    assert (await manager.list_connections())["transport"] == "ble"
 
 
 async def test_invalid_expired_and_revoked_serial_ports(manager):
@@ -78,7 +78,7 @@ async def test_auto_priority(manager, serial_count, ble_count, expected):
     else:
         assert result["error"]["code"] == expected
         assert len(result["candidates"]) == (serial_count or ble_count)
-        assert (await manager.list_connections())["devices"] == []
+        assert (await manager.list_connections())["state"] == "disconnected"
         if result["candidates"]:
             target = result["candidates"][-1]
             if serial_count:
@@ -102,16 +102,14 @@ async def test_mode_confirmation_required_no_ble_fallback(manager):
     task = asyncio.create_task(manager.connect_serial("COM5"))
     await asyncio.sleep(0)
     pending = await manager.list_connections()
-    assert pending["active_transport"] is None and pending["connected_count"] == 0
-    assert pending["devices"][0]["state"] == "connecting"
-    assert not pending["devices"][0]["download_ready"]
+    assert pending["transport"] == "serial" and pending["state"] == "busy"
     gate.set()
     failed = await task
     assert failed["stage"] == "download_mode" and failed["cleanup_complete"]
     assert failed["error"]["code"] == "DOWNLOAD_MODE_FAILED"
-    assert not failed["device"]["download_ready"]
+    assert failed["device"]["state"] == "disconnected"
     assert (await manager.connect_auto())["error"]["code"] == "DOWNLOAD_MODE_FAILED"
-    assert (await manager.list_connections())["active_device_id"] is None
+    assert (await manager.list_connections())["device_id"] is None
     manager.backend.discover.assert_not_awaited()
 
 
@@ -134,7 +132,7 @@ async def test_serial_invalid_status_returns_shape_without_echoing_data(manager)
     client.read = AsyncMock(return_value=b'{[12345,"private-output"]}\r\n')
     result = await manager.download_program("print('private-script')", expected_device_id=target)
     assert result["error"]["code"] == "INVALID_STATUS" and result["stage"] == "upload"
-    assert "手动停止" not in result["error"]["message"]
+    assert "下载失败" in result["error"]["message"]
     diagnostic = result["serial_reply_diagnostic"]
     assert "wrapped=True" in diagnostic and "shape='[#,*]'" in diagnostic
     assert "private" not in str(result) and "12345" not in diagnostic
@@ -152,62 +150,39 @@ async def test_serial_upload_timeout_preserves_port_and_consumes_late_reply(mana
     assert result["error"]["code"] == "DOWNLOAD_TIMEOUT" and "手动停止" in result["error"]["message"]
     assert result["stage"] == "upload" and result["device_status"] is None
     assert result["serial_reply_diagnostic"] == "write_complete=true, rx_bytes=0, reports=0, pending_bytes=0"
-    assert not result["reconnect_required"] and not result["bytes_sent"]
-    assert result["device"]["connected"] and result["device"]["recovery_required"]
-    assert result["device"]["last_download_error"] == "DOWNLOAD_TIMEOUT"
-    assert result["device"]["last_download_stage"] == "upload" and not result["device"]["download_ready"]
-    assert (await manager.list_connections())["active_device_id"] == target
-    assert (await manager.connect_auto())["error"]["code"] == "RECOVERY_REQUIRED"
-    assert result["device"]["serial_retry_ready"]
+    assert not result["bytes_sent"]
+    assert result["device"]["state"] == "connected"
+    assert (await manager.list_connections())["device_id"] == target
+    assert (await manager.connect_auto())["already_connected"]
     client.write.assert_awaited_once()
-
-    # 放行已逾期的上传回执；必须另发文件模式命令，不能再次发送脚本。
     client.read = read
-    recovered = await manager.recover_download(target)
-    assert recovered["ok"] and recovered["already_connected"] and recovered["device"]["download_ready"]
-    assert not recovered["device"]["recovery_required"] and manager._clients[target] is client
-    assert client.write.await_count == 2
-    assert json.loads(client.write.await_args.args[0]) == {"command": "select_mode", "params": {"mode": "file"}}
     retry = await manager.download_program("456", expected_device_id=target)
-    assert retry["ok"] and retry["device"]["last_download_error"] is None
-    assert client.write.await_count == 3 and json.loads(client.write.await_args.args[0])["params"]["script"] == "456"
+    assert retry["ok"] and manager._clients[target] is client
+    assert client.write.await_count == 2 and json.loads(client.write.await_args.args[0])["params"]["script"] == "456"
     manager.serial_backend.discover.assert_awaited_once()
     manager.backend.discover.assert_not_awaited()
 
 
 @pytest.mark.parametrize("extra", [b"", b"[0]\r\n", b"{[0"])
-async def test_serial_new_request_after_silent_upload(manager, monkeypatch, extra):
-    monkeypatch.setattr("icrobot_mcp.serial_transport.LATE_ACK_TIMEOUT", 0.05)
+async def test_serial_new_request_after_silent_upload(manager, extra):
     target = (await manager.connect_auto())["device"]["device_id"]
     client = manager._clients[target]
     client.write = AsyncMock(wraps=client.write)
     client.read = AsyncMock(side_effect=TimeoutError)
     failed = await manager.download_program("old")
     assert failed["error"]["code"] == "DOWNLOAD_TIMEOUT"
-    assert failed["device"]["serial_retry_ready"] and not failed["reconnect_required"]
-    client._reply = b""
-    mode_replies = iter([b"[0]\r\n", extra])
-
-    async def deliver():
-        if client.write.await_count == 2:
-            return next(mode_replies, b"")
-        return await MockSerialClient.read(client)
-
-    client.read = deliver
+    assert failed["device"]["state"] == "connected"
+    replies = iter([extra])
+    client.read = AsyncMock(side_effect=lambda: next(replies, b"") if client.write.await_count == 1 else client._reply)
     retry = await manager.download_program("new", expected_device_id=target)
+    assert retry["ok"] and retry["device_id"] == target
     commands = [json.loads(call.args[0]) for call in client.write.await_args_list]
-    assert commands[1] == {"command": "select_mode", "params": {"mode": "file"}}
-    assert manager._clients[target] is client and client.is_connected
-    if extra:
-        assert not retry["ok"] and retry["stage"] == "download_mode"
-        assert retry["reconnect_required"] and not retry["device"]["serial_retry_ready"]
-        assert len(commands) == 2
-    else:
-        assert retry["ok"] and retry["device_status"] == 0
-        assert len(commands) == 3 and commands[2]["params"]["script"] == "new"
+    assert manager._clients[target] is client
+    assert commands[1]["params"]["script"] == "new"
+    client.read.assert_awaited_once()
 
 
-async def test_serial_missing_ack_only_reopens_original_port_with_permission(manager):
+async def test_serial_missing_ack_keeps_original_port_on_retry(manager):
     manager.serial_backend.client = Mock(wraps=manager.serial_backend.client)
     target = (await manager.connect_auto())["device"]["device_id"]
     original = manager.serial_backend.client.call_args.args[0]
@@ -215,21 +190,19 @@ async def test_serial_missing_ack_only_reopens_original_port_with_permission(man
     client.read = AsyncMock(return_value=b"")
     client.write = AsyncMock(wraps=client.write)
     assert (await manager.download_program("lost", timeout=1))["error"]["code"] == "DOWNLOAD_TIMEOUT"
-    blocked = await manager.recover_download(target)
-    assert blocked["error"]["code"] == "DISCONNECT_REQUIRED"
-    assert blocked["device"]["connected"] and manager._clients[target] is client
+    assert manager._clients[target] is client
     client.write.assert_awaited_once()
     manager.serial_backend.client.assert_called_once()
     # 扫描缓存中出现其他候选，恢复不能改选设备。
     manager.serial_backend.discover.return_value = [SerialPort("COM1", "other", TARGET_VID), original]
     await manager.list_serial_ports()
-    reopened = await manager.recover_download(target, allow_reconnect=True)
-    assert reopened["ok"] and not reopened["already_connected"]
-    assert reopened["device"]["device_id"] == target and reopened["device"]["download_ready"]
-    assert manager.serial_backend.client.call_count == 2
+    client.read = MockSerialClient.read.__get__(client)
+    reopened = await manager.download_program("new", expected_device_id=target)
+    assert reopened["ok"]
+    assert reopened["device"]["device_id"] == target
+    assert manager.serial_backend.client.call_count == 1
     assert manager.serial_backend.client.call_args.args[0] == original
-    assert not client.is_connected and manager._clients[target] is not client
-    assert not reopened["device"]["protocol_verified"]
+    assert client.is_connected and manager._clients[target] is client
     manager.backend.discover.assert_not_awaited()
 
 
@@ -239,20 +212,17 @@ async def test_serial_recovery_rejects_reassigned_port(manager, monkeypatch):
     ports = Mock(return_value=[original])
     driver = Mock()
     driver.return_value.write.side_effect = len
-    # 第二条状态归属不明，必须在授权后核验并重开原端口。
+    # 显式断开后用缓存重新连接，也必须核验端口身份。
     driver.return_value.read.side_effect = [b"[0]\r\n", b"[0,0]\r\n[0]\r\n"]
     monkeypatch.setattr("icrobot_mcp.serial_transport._ports", ports)
     monkeypatch.setattr("serial.Serial", driver)
     manager.serial_backend.client = SerialBackend().client
     assert (await manager.connect_auto())["ok"]
     failed = await manager.download_program("test")
-    assert failed["error"]["code"] == "INVALID_STATUS" and failed["reconnect_required"]
-    assert not failed["device"]["serial_retry_ready"]
-    assert (await manager.download_program("new"))["error"]["code"] == "DISCONNECT_REQUIRED"
+    assert failed["error"]["code"] == "INVALID_STATUS"
+    assert (await manager.disconnect_device(original.device_id))["ok"]
     ports.return_value = [replace(original, serial_number="another")]
-    manager.serial_backend.discover.return_value = ports.return_value
-    await manager.list_serial_ports()
-    result = await manager.recover_download(original.device_id, allow_reconnect=True)
+    result = await manager.connect_serial(original.port)
     assert result["error"]["code"] == "DEVICE_NOT_FOUND"
     driver.assert_called_once()
     assert driver.return_value.write.call_count == 2
@@ -260,12 +230,12 @@ async def test_serial_recovery_rejects_reassigned_port(manager, monkeypatch):
 
 
 @pytest.mark.parametrize("disconnect", [False, True])
-async def test_serial_recovery_needs_independent_mode_ack(manager, disconnect):
+async def test_serial_retry_needs_independent_upload_ack(manager, disconnect):
     target = (await manager.connect_auto())["device"]["device_id"]
     client = manager._clients[target]
     client.read = AsyncMock(return_value=b"{[1]}\r\n")
     failed = await manager.download_program("test")
-    assert failed["error"]["code"] == "SERIAL_REJECTED" and not failed["reconnect_required"]
+    assert failed["error"]["code"] == "SERIAL_REJECTED"
     started, release = asyncio.Event(), asyncio.Event()
 
     async def wait_mode_ack():
@@ -275,24 +245,23 @@ async def test_serial_recovery_needs_independent_mode_ack(manager, disconnect):
 
     client.read = wait_mode_ack
     client.write = AsyncMock(wraps=client.write)
-    task = asyncio.create_task(manager.recover_download(target))
+    task = asyncio.create_task(manager.download_program("retry", expected_device_id=target))
     try:
         await asyncio.wait_for(started.wait(), 1)
         snap = (await manager.get_device_status(target))["device"]
-        assert snap["download_state"] == "recovering" and not snap["download_ready"]
+        assert snap["state"] == "busy"
         assert (await manager.download_program("other"))["error"]["code"] == "BUSY"
-        assert (await manager.recover_download(target))["error"]["code"] == "BUSY"
         if disconnect:
             await client.disconnect()
     finally:
         release.set()
         result = await asyncio.wait_for(task, 1)
     client.write.assert_awaited_once()
-    assert json.loads(client.write.await_args.args[0])["command"] == "select_mode"
+    assert json.loads(client.write.await_args.args[0])["command"] == "upload_script"
     if disconnect:
-        assert result["error"]["code"] == "CONNECTION_LOST" and not result["device"]["connected"]
+        assert result["error"]["code"] == "CONNECTION_LOST" and result["device"]["state"] == "disconnected"
     else:
-        assert result["ok"] and result["device"]["download_ready"]
+        assert result["ok"] and result["device"]["state"] == "connected"
 
 
 async def test_target_guard_busy_and_loss(manager):
@@ -306,14 +275,14 @@ async def test_target_guard_busy_and_loss(manager):
     task = asyncio.create_task(manager.download_program("123", expected_device_id=target))
     await asyncio.sleep(0)
     snap = (await manager.get_device_status(target))["device"]
-    assert snap["download_state"] == "downloading" and not snap["download_ready"]
+    assert snap["state"] == "busy"
     assert (await manager.download_program("456"))["error"]["code"] == "BUSY"
     await client.disconnect()
     interrupted = await asyncio.wait_for(task, timeout=1)
     assert interrupted["error"]["code"] == "CONNECTION_LOST"
     assert interrupted["bytes_sent"] == interrupted["packets_sent"] == 0
     snap = (await manager.get_device_status(target))["device"]
-    assert snap["disconnect_reason"] == "connection_lost" and not snap["download_ready"]
+    assert snap["state"] == "disconnected"
     client.write.assert_awaited_once()
 
 
@@ -332,80 +301,66 @@ async def test_disconnecting_is_not_download_ready(manager):
     task = asyncio.create_task(manager.disconnect_device(target))
     try:
         await asyncio.wait_for(started.wait(), timeout=1)
-        assert not (await manager.get_device_status(target))["device"]["download_ready"]
-        assert not (await manager.list_connections())["devices"][0]["download_ready"]
+        assert (await manager.get_device_status(target))["device"]["state"] == "busy"
+        assert (await manager.list_connections())["state"] == "busy"
     finally:
         release.set()
         result = await task
-    assert result["ok"] and not result["device"]["connected"]
+    assert result["ok"] and result["device"]["state"] == "disconnected"
 
 
 async def test_serial_shutdown(manager):
     target = (await manager.connect_auto())["device"]["device_id"]
     await manager.close()
-    assert (await manager.get_device_status(target))["device"]["disconnect_reason"] == "server_shutdown"
+    assert (await manager.get_device_status(target))["device"]["state"] == "disconnected"
     for result in (await manager.list_serial_ports(), await manager.connect_auto(),
                    await manager.connect_serial("COM5")):
         assert result["error"]["code"] == "SERVER_CLOSED"
 
 
-@pytest.mark.parametrize("first_ack,problem,expected", [
-    (b"[0,0]\r\n[0]\r\n", None, None),
-    (b"{[0]}\r", None, None),
-    (b"[0,0]\r\n[0]\r\n", "reassigned", "DEVICE_NOT_FOUND"),
-    (b"[0,0]\r\n[0]\r\n", "occupied", "SERIAL_PORT_BUSY"),
-    (b"[0,0]\r\n[0]\r\n", "rejected", "DOWNLOAD_MODE_FAILED"),
+@pytest.mark.parametrize("first_ack,next_ack,expected", [
+    (b"[0,0]\r\n[0]\r\n", b"[0]\r\n", None),
+    (b"{[0]}\r", b"{[0]}\r\n", None),
+    (b"", b"", "DOWNLOAD_TIMEOUT"),
+    (b"[0,0]\r\n", b"[1]\r\n", "SERIAL_REJECTED"),
+    (b"[0,0]\r\n", b"[0,0]\r\n", "INVALID_STATUS"),
 ])
-async def test_targeted_retry_reopens_only_original_serial_port(manager, monkeypatch, first_ack, problem, expected):
-    # 两个独立的模拟驱动句柄，只有写入命令后才产生对应回执。
+async def test_retry_clears_before_write_and_keeps_handle(manager, monkeypatch, first_ack, next_ack, expected):
     original, = await MockSerialBackend().discover()
-    ports = Mock(return_value=[original])
-    old, new = Mock(), Mock()
-    mode = {"command": "select_mode", "params": {"mode": "file"}}
+    handle = Mock()
+    driver = Mock(return_value=handle)
+    replies, events = [], []
+    acks = iter([b"[0]\r\n", first_ack, next_ack])
 
-    def configure(handle, mode_ack, upload_ack):
-        replies = []
+    def clear():
+        events.append("clear")
+        replies.clear()
 
-        def write(raw):
-            replies.append(mode_ack if json.loads(raw) == mode else upload_ack)
-            return len(raw)
+    def write(raw):
+        events.append(json.loads(raw)["command"])
+        replies.append(next(acks))
+        return len(raw)
 
-        handle.write.side_effect = write
-        handle.read.side_effect = lambda size: replies.pop(0) if replies else b""
-
-    configure(old, b"[0]\r\n", first_ack)
-    configure(new, b"[1]\r\n" if problem == "rejected" else b"[0]\r\n", b"{[0]}\r\n")
-    driver = Mock(side_effect=[old, PermissionError() if problem == "occupied" else new])
-    monkeypatch.setattr("icrobot_mcp.serial_transport._ports", ports)
+    handle.reset_input_buffer.side_effect = clear
+    handle.write.side_effect = write
+    handle.read.side_effect = lambda size: replies.pop(0) if replies else b""
+    monkeypatch.setattr("icrobot_mcp.serial_transport._ports", lambda: [original])
     monkeypatch.setattr("serial.Serial", driver)
     manager.serial_backend.client = SerialBackend().client
     target = (await manager.connect_auto())["device"]["device_id"]
     failed = await manager.download_program("old", timeout=1, expected_device_id=target)
     assert failed["error"]["code"] == ("INVALID_STATUS" if first_ack.endswith(b"\n") else "DOWNLOAD_TIMEOUT")
-    assert failed["reconnect_required"] and failed["device"]["serial_reopen_ready"]
-    assert not failed["device"]["serial_retry_ready"]
-    driver.assert_called_once()
     assert (await manager.download_program("never", expected_device_id="serial:COM4"))["error"]["code"] == "TARGET_MISMATCH"
-    old.close.assert_not_called()
-
-    if problem == "reassigned":
-        ports.return_value = [replace(original, serial_number="replacement")]
-        manager.serial_backend.discover.return_value = ports.return_value
-        await manager.list_serial_ports()
-    retry = await manager.download_program("new", slot=4, expected_device_id=target)
+    replies.append(b"[0]\r\n")
+    retry = await manager.download_program("new", slot=4, timeout=1, expected_device_id=target)
     assert RootModel[DownloadResult](retry).model_dump(mode="json") == retry
-    old.close.assert_called_once()
-    assert driver.call_count == (1 if problem == "reassigned" else 2)
-    assert all(call.kwargs["port"] == original.port for call in driver.call_args_list)
-    assert [json.loads(c.args[0]) for c in old.write.call_args_list] == [
-        mode, {"command": "upload_script", "params": {"name": "1.py", "script": "old"}}]
-    commands = [json.loads(c.args[0]) for c in new.write.call_args_list]
+    assert events == ["clear", "select_mode", "clear", "upload_script", "clear", "upload_script"]
+    assert json.loads(handle.write.call_args.args[0])["params"] == {"name": "4.py", "script": "new"}
+    driver.assert_called_once()
+    handle.close.assert_not_called()
+    assert retry["device"]["state"] == "connected"
     if expected:
         assert not retry["ok"] and retry["error"]["code"] == expected
-        assert retry["stage"] == "download_mode" and retry["bytes_sent"] == retry["packets_sent"] == 0
-        assert commands == ([mode] if problem == "rejected" else [])
     else:
-        assert retry["ok"] and retry["device_status"] == 0 and retry["device_id"] == target
-        assert not retry["device"]["serial_reopen_ready"] and not retry["device"]["serial_retry_ready"]
-        assert commands == [mode, {"command": "upload_script", "params": {"name": "4.py", "script": "new"}}]
+        assert retry["ok"] and retry["device_status"] == 0
     manager.backend.discover.assert_not_awaited()

@@ -58,13 +58,12 @@ async def test_sustained_reports_allow_one_upload_but_only_its_ack_confirms_succ
     if not ack:
         port.upload_reply = b""
     connected = await asyncio.wait_for(manager.connect_auto(), timeout=3)
-    assert connected["ok"] and connected["device"]["download_ready"]
-    assert not connected["device"]["protocol_verified"]
+    assert connected["ok"] and connected["device"]["state"] == "connected"
     assert port.commands == [MODE]
 
     result = await manager.download_program(SCRIPT, expected_device_id="serial:COM25", timeout=1)
     assert port.commands == [MODE, UPLOAD]
-    assert result["device"]["connected"] and result["device"]["protocol_verified"] is ack
+    assert result["device"]["state"] == "connected" and result["ok"] is ack
     if ack:
         assert result["ok"] and result["device_status"] == 0
         assert result["bytes_sent"] == len(SCRIPT.encode()) and result["packets_sent"] == 1
@@ -105,5 +104,5 @@ async def test_single_report_or_explicit_rejection_blocks_upload(com25, reply, c
     result = await manager.connect_serial("COM25", timeout=1)
     assert not result["ok"] and result["error"]["code"] == code
     assert result["stage"] == "download_mode" and result["cleanup_complete"]
-    assert not result["device"]["download_ready"] and not port.is_connected
+    assert result["device"]["state"] == "disconnected" and not port.is_connected
     assert port.commands == [MODE]

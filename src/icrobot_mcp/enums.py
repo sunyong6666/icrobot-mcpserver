@@ -14,23 +14,9 @@ class Transport(StrEnum):
 
 
 class ConnectionState(StrEnum):
-    """连接状态。断开失败时仍保留连接句柄。"""
-
-    CONNECTING = "connecting"
-    CONNECTED = "connected"
-    VERIFYING = "verifying"
     DISCONNECTED = "disconnected"
-    DISCONNECT_FAILED = "disconnect_failed"
-
-
-class DownloadState(StrEnum):
-    """本次连接的下载进度，不表示程序是否正在运行。"""
-
-    IDLE = "idle"
-    DOWNLOADING = "downloading"
-    RECOVERING = "recovering"
-    SUCCEEDED = "succeeded"
-    FAILED = "failed"
+    CONNECTED = "connected"
+    BUSY = "busy"
 
 
 class DeviceStatus(IntEnum):
@@ -39,13 +25,6 @@ class DeviceStatus(IntEnum):
     SUCCESS = 0
     FAILED = 1
     TIMEOUT = 2
-
-
-class DisconnectReason(StrEnum):
-    CONNECTION_LOST = "connection_lost"
-    CONNECT_FAILED = "connect_failed"
-    USER_REQUESTED = "user_requested"
-    SERVER_SHUTDOWN = "server_shutdown"
 
 
 class ConnectionStage(StrEnum):
@@ -86,12 +65,7 @@ class ErrorCode(StrEnum):
     UNKNOWN_DEVICE = "UNKNOWN_DEVICE"
     NOT_CONNECTED = "NOT_CONNECTED"
     CONNECTION_LOST = "CONNECTION_LOST"
-    CONNECTION_VERIFYING = "CONNECTION_VERIFYING"
-    RECOVERY_REQUIRED = "RECOVERY_REQUIRED"
-    STOP_CONFIRMATION_REQUIRED = "STOP_CONFIRMATION_REQUIRED"
     DOWNLOAD_INTERRUPTED = "DOWNLOAD_INTERRUPTED"
-    DOWNLOAD_CANCELLED = "DOWNLOAD_CANCELLED"
-    DISCONNECT_REQUIRED = "DISCONNECT_REQUIRED"
     DISCONNECT_FAILED = "DISCONNECT_FAILED"
     DOWNLOAD_TIMEOUT = "DOWNLOAD_TIMEOUT"
     DOWNLOAD_WRITE_FAILED = "DOWNLOAD_WRITE_FAILED"

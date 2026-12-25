@@ -23,7 +23,7 @@ async def check_service(params: StdioServerParameters):
             init = await session.initialize()
             assert init.serverInfo.name == NAME
             tools = await session.list_tools()
-            assert len(tools.tools) == 10
+            assert len(tools.tools) == 9
 
             async def call(tool, **kwargs):
                 reply = await session.call_tool(tool, kwargs)
@@ -41,7 +41,7 @@ async def check_service(params: StdioServerParameters):
                     scan = await call("scan_devices", timeout=1)
                     connected = await call("connect_device", device_id=scan["devices"][0]["device_id"])
                 device = connected["device"]
-                assert device["transport"] == transport and device["download_ready"]
+                assert device["transport"] == transport and device["state"] == "connected"
                 result = await call("download_program", program="icrobot.display.clear()\n",
                                     expected_device_id=device["device_id"])
                 assert result["device_status"] == 0 and result["slot"] == 1
@@ -82,7 +82,7 @@ def main():
                        cwd=cwd, env=env, check=True, timeout=45)
         params = StdioServerParameters(command=npx, args=[*args, "--mock"], cwd=cwd, env=env)
         asyncio.run(check_service(params))
-    print("离线 npm 包验证通过：npx 启动、MCP 握手、10 个工具、模拟串口与蓝牙下载。")
+    print("离线 npm 包验证通过：npx 启动、MCP 握手、9 个工具、模拟串口与蓝牙下载。")
 
 
 if __name__ == "__main__":

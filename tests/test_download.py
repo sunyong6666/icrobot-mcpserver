@@ -53,7 +53,7 @@ async def test_mode_once_then_download_in_exact_order(target):
     assert client.frames[5] == bytes.fromhex("BB 01 05 00 06 E4 51")
     assert client.frames.count(DOWNLOAD_MODE) == 1
     status = (await manager.get_device_status(device_id))["device"]
-    assert status["download_state"] == "succeeded" and status["protocol_verified"]
+    assert status["state"] == "connected"
 
 
 @pytest.mark.parametrize("method", ["start_notify", "write_gatt_char"])
@@ -97,7 +97,7 @@ async def test_wait_for_each_ack_and_reject_parallel_download(target):
         assert len(client.frames) == index + 2
         assert not task.done()
         status = (await manager.get_device_status(device_id))["device"]
-        assert status["download_state"] == "downloading"
+        assert status["state"] == "busy"
         assert (await manager.download_program("other"))["error"]["code"] == "BUSY"
         emit(b"\x00")
         emit(b"\x00")  # 同一回调周期中的重复回执不计入下一包。
@@ -123,15 +123,12 @@ async def test_first_bad_ack_stops_download(target, when, reply, code, stage, se
     assert result["device_status"] == (None if code == "INVALID_STATUS" else reply[0])
     # 包括 1、2 和无有效回执时的显式 null，输出校验不能丢失现场信息。
     assert RootModel[DownloadResult](result).model_dump(mode="json") == result
-    assert result["reconnect_required"] == (code == "INVALID_STATUS")
-    assert result["device"]["connected"] and result["device"]["recovery_required"]
-    assert not result["device"]["download_ready"]
-    assert result["device"]["last_download_error"] == code
-    assert result["device"]["last_download_stage"] == stage
+    assert result["device"]["state"] == "connected"
+    assert result["error"]["retryable"]
     assert len(client.frames) == when + 1
     if code == "DEVICE_DOWNLOAD_TIMEOUT":
         assert "手动停止" in result["error"]["message"]
-        assert "核对目标坑位" in result["error"]["message"]
+        assert "核对目标坑位" not in result["error"]["message"]
         assert "尚未发送" not in result["error"]["message"]
 
 
@@ -144,9 +141,10 @@ async def test_local_ack_timeout_does_not_reuse_late_reply(target, monkeypatch):
     assert result["error"]["code"] == "DOWNLOAD_TIMEOUT"
     assert result["device_status"] is None and result["stage"] == "start"
     emit(b"\x00")
-    assert (await manager.download_program("retry"))["error"]["code"] == "RECOVERY_REQUIRED"
-    assert (await manager.connect_device(device_id))["error"]["code"] == "RECOVERY_REQUIRED"
+    assert (await manager.connect_device(device_id))["already_connected"]
     assert len(client.frames) == 2
+    assert (await manager.download_program("retry"))["error"]["code"] == "DOWNLOAD_TIMEOUT"
+    assert len(client.frames) == 3
     await manager.disconnect_device(device_id)
     assert (await manager.connect_device(device_id))["ok"]
     assert (await manager.download_program("retry"))["ok"]
@@ -154,7 +152,7 @@ async def test_local_ack_timeout_does_not_reuse_late_reply(target, monkeypatch):
 
 @pytest.mark.parametrize("recheck,state,code", [
     (True, "connected", "DOWNLOAD_INTERRUPTED"),
-    (False, "verifying", "CONNECTION_VERIFYING"),
+    (False, "busy", "DOWNLOAD_INTERRUPTED"),
 ])
 async def test_transient_link_read_after_ack_does_not_report_disconnect(target, monkeypatch, recheck, state, code):
     manager, device_id, client = target
@@ -164,11 +162,10 @@ async def test_transient_link_read_after_ack_does_not_report_disconnect(target, 
         patch.setattr(type(client), "is_connected", property(lambda _: next(readings)))
         result = await manager.download_program("test")
     assert result["error"]["code"] == code and "已断开" not in result["error"]["message"]
-    assert result["device"]["state"] == state and result["device"]["connected"]
-    assert result["device"]["recovery_required"] and not result["device"]["download_ready"]
-    assert (await manager.list_connections())["active_device_id"] == device_id
+    assert result["device"]["state"] == state
+    assert (await manager.list_connections())["device_id"] == device_id
     assert len(client.frames) == 2
-    assert (await manager.recover_download(device_id))["ok"]
+    assert (await manager.connect_auto())["ok"]
     assert client.frames == [DOWNLOAD_MODE, download.start_packet(1, 4)]
 
 
@@ -183,7 +180,6 @@ async def test_total_timeout_includes_blocked_write(target):
         result = await manager.download_program("abc", timeout=1)
     assert result["error"]["code"] == "DOWNLOAD_TIMEOUT"
     assert result["stage"] == "start"
-    assert result["reconnect_required"]
     client.write_gatt_char.assert_awaited_once()
 
 
@@ -217,41 +213,26 @@ async def test_recover_after_timeout_without_advertisement(target, monkeypatch, 
         failure = await manager.download_program("second")
     assert failure["error"]["code"] == ("DEVICE_DOWNLOAD_TIMEOUT" if timeout_kind == "device" else "DOWNLOAD_TIMEOUT")
     assert failure["stage"] == stage
-    assert ("尚未发送" if stage == "start" else "核对目标坑位") in failure["error"]["message"]
+    assert "下载失败" in failure["error"]["message"]
     assert "手动停止" in failure["error"]["message"]
     assert "重连" not in failure["error"]["message"]
-    assert not failure["reconnect_required"] and failure["device"]["connected"]
-    assert failure["device"]["recovery_required"] and failure["device"]["download_state"] == "failed"
+    assert failure["device"]["state"] == "connected"
     written = list(client.frames)
     assert written == before + [
         download.start_packet(1, 6), download.data_packet(b"second"), download.END_PACKET,
     ][:when]
     manager.backend.discover = AsyncMock(return_value=[])
     assert (await manager.scan_devices())["count"] == 0
-    assert (await manager.list_connections())["active_device_id"] == device_id
-    assert (await manager.connect_auto())["error"]["code"] == "RECOVERY_REQUIRED"
+    assert (await manager.list_connections())["device_id"] == device_id
+    assert (await manager.connect_auto())["already_connected"]
     if timeout_kind == "local":
         emit(b"\x00")
     assert (await manager.get_device_status(device_id))["device"] == failure["device"]
     assert client.frames == written
-    # 即使已有迟到回执或重连许可，也要先等用户确认停止。
-    for kwargs in ({}, {"allow_reconnect": True}):
-        blocked = await manager.recover_download(device_id, **kwargs)
-        assert not blocked["ok"] and blocked["error"]["code"] == "STOP_CONFIRMATION_REQUIRED"
-        assert "手动停止" in blocked["error"]["message"]
-        assert blocked["device"] == failure["device"]
-        assert RootModel[ConnectResult](blocked).model_dump(mode="json") == blocked
-        assert client.frames == written and client.is_connected
-    recovered = await manager.recover_download(device_id, program_stopped_confirmed=True)
-    assert recovered["ok"] and recovered["already_connected"] and recovered["device"]["download_ready"]
-    assert recovered["device"]["last_download_error"] == failure["error"]["code"]
-    assert not recovered["device"]["recovery_required"]
-    assert client.frames == written
     client.start_notify.assert_awaited_once()
     client.emit_status = emit
     success = await manager.download_program("third", expected_device_id=device_id)
-    assert success["ok"] and success["device"]["last_download_error"] is None
-    assert success["device"]["last_download_stage"] is None
+    assert success["ok"]
     assert client.frames == written + [
         download.start_packet(1, 5), download.data_packet(b"third"), download.END_PACKET,
     ]
@@ -259,56 +240,37 @@ async def test_recover_after_timeout_without_advertisement(target, monkeypatch, 
     manager.backend.discover.assert_awaited_once()
 
 
-async def test_new_ble_timeout_needs_fresh_stop_confirmation(target):
+async def test_each_user_request_attempts_one_upload(target):
     manager, device_id, client = target
     emit = client.emit_status
     client.emit_status = lambda _: emit(b"\x02")
-    assert (await manager.download_program("pass"))["error"]["code"] == "DEVICE_DOWNLOAD_TIMEOUT"
-    assert (await manager.recover_download(device_id, program_stopped_confirmed=True))["ok"]
-    assert (await manager.download_program("pass"))["error"]["code"] == "DEVICE_DOWNLOAD_TIMEOUT"
-    written = list(client.frames)
-    result = await manager.recover_download(device_id)
-    assert result["error"]["code"] == "STOP_CONFIRMATION_REQUIRED"
-    assert client.is_connected and client.frames == written
+    for attempt in range(2):
+        assert (await manager.download_program("pass"))["error"]["code"] == "DEVICE_DOWNLOAD_TIMEOUT"
+        assert client.frames == [DOWNLOAD_MODE] + [download.start_packet(1, 4)] * (attempt + 1)
+    client.emit_status = emit
+    assert (await manager.download_program("pass", expected_device_id=device_id))["ok"]
 
 
-@pytest.mark.parametrize("can_close", [True, False])
-async def test_reconnect_only_original_with_permission_and_no_replay(target, monkeypatch, can_close):
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_retry_does_not_reconnect_or_rescan(target, monkeypatch, confirmed):
     manager, device_id, client = target
-    monkeypatch.setattr(download, "PACKET_TIMEOUT", 0.02)
-    monkeypatch.setattr(download, "LATE_ACK_TIMEOUT", 0.02)
+    monkeypatch.setattr(download, "PACKET_TIMEOUT", 0.05)
+    emit = client.emit_status
     client.emit_status = Mock()
     assert not (await manager.download_program("lost"))["ok"]
-    manager.backend.discover = AsyncMock(return_value=[])
+    manager.backend.discover = AsyncMock()
     manager.serial_backend.discover = AsyncMock()
-    await manager.scan_devices()
-    assert device_id not in manager._cache
-    result = await manager.recover_download(device_id, program_stopped_confirmed=True)
-    assert result["error"]["code"] == "DISCONNECT_REQUIRED"
+    if confirmed:
+        client.emit_status = emit
+    retry = await manager.download_program("new", expected_device_id=device_id)
+    assert retry["ok"] is confirmed
     assert manager._clients[device_id] is client and client.is_connected
-    assert len(client.frames) == 2
-    if not can_close:
-        client.disconnect = AsyncMock(side_effect=OSError())
-    blocked = await manager.recover_download(device_id, allow_reconnect=True)
-    assert blocked["error"]["code"] == "STOP_CONFIRMATION_REQUIRED"
-    assert manager._clients[device_id] is client and client.is_connected
-    retry = await manager.recover_download(device_id, allow_reconnect=True, program_stopped_confirmed=True)
-    manager.backend.discover.assert_awaited_once()
+    assert client.frames == [DOWNLOAD_MODE, download.start_packet(1, 4), download.start_packet(1, 3)] + (
+        [download.data_packet(b"new"), download.END_PACKET] if confirmed else [])
+    manager.backend.discover.assert_not_awaited()
     manager.serial_backend.discover.assert_not_awaited()
-    if can_close:
-        assert retry["ok"] and not retry["already_connected"]
-        assert retry["device"]["device_id"] == device_id and retry["device"]["download_ready"]
-        assert not client.is_connected
-        new = manager._clients[device_id]
-        assert new is not client and new.frames == [DOWNLOAD_MODE]
-        client.callback(client)
-        assert (await manager.list_connections())["active_device_id"] == device_id
-    else:
-        assert retry["error"]["code"] == "DISCONNECT_FAILED"
-        assert retry["device"]["state"] == "disconnect_failed"
-        manager.backend.client.assert_called_once()
-        assert manager._clients[device_id] is client
-        client.disconnect = MockClient.disconnect.__get__(client)
+    manager.backend.client.assert_called_once()
+    client.start_notify.assert_awaited_once()
 
 
 async def test_recovery_concurrency_and_cancel(target, monkeypatch):
@@ -317,19 +279,16 @@ async def test_recovery_concurrency_and_cancel(target, monkeypatch):
     client.emit_status = Mock()
     assert (await manager.download_program("test"))["error"]["code"] == "DOWNLOAD_TIMEOUT"
     written = list(client.frames)
-    recovery = asyncio.create_task(manager.recover_download(device_id, program_stopped_confirmed=True))
-    await asyncio.sleep(0)  # 恢复正在等待原包的迟到回执，不重新写入下载模式。
+    recovery = asyncio.create_task(manager.download_program("retry"))
+    await asyncio.sleep(0)  # 新请求尚未发送开始包。
     snap = (await manager.get_device_status(device_id))["device"]
-    assert snap["download_state"] == "recovering" and not snap["download_ready"]
+    assert snap["state"] == "busy"
     assert (await manager.download_program("other"))["error"]["code"] == "BUSY"
-    assert (await manager.recover_download(device_id))["error"]["code"] == "BUSY"
     recovery.cancel()
     with pytest.raises(asyncio.CancelledError):
         await recovery
     snap = (await manager.get_device_status(device_id))["device"]
-    assert snap["connected"] and snap["recovery_required"] and not snap["download_ready"]
-    failed = await manager.recover_download(device_id, program_stopped_confirmed=True)
-    assert failed["error"]["code"] == "DISCONNECT_REQUIRED"
+    assert snap["state"] == "connected"
     assert client.frames == written
 
 
@@ -344,12 +303,12 @@ async def test_interruption_while_waiting_for_device(target, cancel):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert (await manager.download_program("retry"))["error"]["code"] == "RECOVERY_REQUIRED"
-        assert (await manager.get_device_status(device_id))["device"]["last_download_error"] == "DOWNLOAD_CANCELLED"
+        assert (await manager.list_connections())["state"] == "connected"
     else:
         await client.disconnect()
         result = await asyncio.wait_for(task, 1)
         assert result["error"]["code"] == "CONNECTION_LOST"
-        assert (await manager.list_connections())["connected_count"] == 0
-    assert (await manager.get_device_status(device_id))["device"]["download_state"] == "failed"
+        assert (await manager.list_connections())["state"] == "disconnected"
+    assert (await manager.get_device_status(device_id))["device"]["state"] == (
+        "connected" if cancel else "disconnected")
     assert len(client.frames) == 2

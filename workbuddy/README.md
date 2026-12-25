@@ -73,7 +73,7 @@ uv pip install --python .\.venv\Scripts\python.exe "pyinstaller>=6.14,<7"
 .\.venv\Scripts\python.exe -X utf8 scripts\test_package.py
 ```
 
-构建脚本验证版本、单一服务、Skill 引用和 ZIP 文件清单，并在 `dist/icrobot-connect/` 展开一份供检查。只预览 ZIP 可给 `build_connector.py` 加 `--zip-only`。离线验证在独立临时目录安装本地 TGZ，使用正式启动参数追加 `--mock`，校验 MCP 握手、10 个工具及模拟串口和蓝牙下载。它不验证公共仓库、WorkBuddy 客户端或真实设备。
+构建脚本验证版本、单一服务、Skill 引用和 ZIP 文件清单，并在 `dist/icrobot-connect/` 展开一份供检查。只预览 ZIP 可给 `build_connector.py` 加 `--zip-only`。离线验证在独立临时目录安装本地 TGZ，使用正式启动参数追加 `--mock`，校验 MCP 握手、9 个工具及模拟串口和蓝牙下载。它不验证公共仓库、WorkBuddy 客户端或真实设备。
 
 ### 上架顺序
 

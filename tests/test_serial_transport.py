@@ -233,8 +233,6 @@ async def test_wrong_upload_ack_cannot_be_overridden_by_extra_success(reply, cod
         await channel.upload(b"test", 2, progress)
     assert err.value.code == code and err.value.status is None
     assert progress.bytes_sent == progress.packets_sent == 0
-    assert not channel.can_attempt_recovery
-    assert not await channel.recover()
 
 
 @pytest.mark.parametrize("status", [b"{[0]}", b"[1]"])
@@ -304,7 +302,6 @@ async def test_log_after_mode_confirmation_does_not_break_recovery(link):
     client.read = AsyncMock(side_effect=[b"[1]\r\n", b"[0]\r\n[INFO]\r\n"])
     with pytest.raises(DownloadError):
         await channel.upload(b"old", 1, DownloadProgress())
-    assert await channel.recover()
 
 
 async def test_mode_requires_full_crlf_and_independent_ack():
@@ -322,8 +319,7 @@ async def test_mode_requires_full_crlf_and_independent_ack():
 
 
 @pytest.fixture
-async def link(monkeypatch):
-    monkeypatch.setattr(serial_transport, "LATE_ACK_TIMEOUT", 0.05)
+async def link():
     client = MockSerialClient(lambda _: channel.connection_lost())
     channel = SerialDownloadChannel(client)
     await client.connect()
@@ -339,60 +335,53 @@ async def interrupted(channel, client, *, mode=False):
     exchange = channel.open() if mode else channel.upload(b"old", 1, DownloadProgress())
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(exchange, 0.04)
-    assert channel.can_attempt_recovery
 
 
 @pytest.mark.parametrize("mode", [True, False])
-async def test_recovery_completes_old_line_then_requires_independent_file_ack(link, mode):
+async def test_retry_discards_old_line_then_requires_independent_upload_ack(link, mode):
     channel, client = link
     await interrupted(channel, client, mode=mode)
-    client.read = AsyncMock(side_effect=[b"\n", b"[0]\r", b"\n"])
-    assert await channel.recover()
-    assert not channel.can_attempt_recovery and not await channel.recover()
-    assert client.read.await_count == 3
-    assert client.write.await_count == 2
-    client.write.assert_awaited_with(b'{"command":"select_mode","params":{"mode":"file"}}\n')
-    client.read = AsyncMock(return_value=b"{[0]}\r\n")
+    client.read = AsyncMock(side_effect=[b"[0]\r", b"\n"])
+    client.read.assert_not_awaited()
+    client.write.assert_awaited_once()
     progress = DownloadProgress()
     await channel.upload(b"new", 2, progress)
     assert progress.bytes_sent == 3
 
 
-@pytest.mark.parametrize("tail", [b"", b"\n[0]\r\n", b"\n[", b"\n{[false]}\r\n", b"x\r\n"])
-async def test_recovery_refuses_missing_or_ambiguous_late_reply_without_writing(link, tail):
+@pytest.mark.parametrize("tail", [b"", b"\n[1]\r\n", b"\n[", b"\n{[false]}\r\n", b"x\r\n"])
+async def test_retry_without_valid_reply_fails(link, tail):
     channel, client = link
     await interrupted(channel, client)
     chunks = iter([tail])
     client.read = AsyncMock(side_effect=lambda: next(chunks, b""))
-    assert not await channel.recover()
-    assert client.is_connected
-    client.write.assert_awaited_once()
-
-
-@pytest.mark.parametrize("reply", [b"", b"[1]\r\n", b"[0]\r\n[0]\r\n", b"{[false]}\r\n"])
-async def test_recovery_does_not_count_old_success_as_new_file_ack(link, reply):
-    channel, client = link
-    await interrupted(channel, client)
-    chunks = iter([b"\n", reply])
-    client.read = AsyncMock(side_effect=lambda: next(chunks, b""))
-    if not reply:
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(channel.recover(), 0.08)
-    else:
-        assert not await channel.recover()
-    assert not channel.can_attempt_recovery and not await channel.recover()
+    with pytest.raises((TimeoutError, DownloadError)):
+        await asyncio.wait_for(channel.upload(b"new", 1, DownloadProgress()), 0.08)
     assert client.is_connected and client.write.await_count == 2
 
 
-async def test_rejected_upload_allows_one_new_mode_without_retrying_script(link):
+@pytest.mark.parametrize("reply", [b"", b"[1]\r\n", b"[0]\r\n[0]\r\n", b"{[false]}\r\n"])
+async def test_recovery_does_not_count_old_success_as_new_upload_ack(link, reply):
+    channel, client = link
+    await interrupted(channel, client)
+    chunks = iter([reply])
+    client.read = AsyncMock(side_effect=lambda: next(chunks, b""))
+    if reply == b"[0]\r\n[0]\r\n":
+        await channel.upload(b"new", 1, DownloadProgress())
+    else:
+        with pytest.raises(DownloadError if reply else TimeoutError):
+            await asyncio.wait_for(channel.upload(b"new", 1, DownloadProgress()), 0.08)
+    assert client.is_connected and client.write.await_count == 2
+
+
+async def test_rejected_upload_does_not_resend_mode_or_script(link):
     channel, client = link
     client.read = AsyncMock(side_effect=[b"{[1]}\r\n", b"[0]\r\n"])
     with pytest.raises(DownloadError) as err:
         await channel.upload(b"old", 3, DownloadProgress())
-    assert err.value.code == "SERIAL_REJECTED" and channel.can_attempt_recovery
-    assert await channel.recover()
+    assert err.value.code == "SERIAL_REJECTED"
     assert [json.loads(c.args[0])["command"] for c in client.write.await_args_list] == [
-        "upload_script", "select_mode"]
+        "upload_script"]
 
 
 async def test_unknown_write_result_never_attempts_mode_recovery(link):
@@ -400,7 +389,6 @@ async def test_unknown_write_result_never_attempts_mode_recovery(link):
     client.write.side_effect = TimeoutError
     with pytest.raises(TimeoutError):
         await channel.upload(b"old", 3, DownloadProgress())
-    assert not channel.can_attempt_recovery and not await channel.recover()
     client.write.assert_awaited_once()
 
 
@@ -428,9 +416,9 @@ async def test_cancelled_driver_read_is_consumed_before_starting_another_read(dr
             await upload
         handle.read.side_effect = [b"[0]\r\n"]
         release.set()
-        assert await channel.recover()
+        await channel.upload(b"retry", 1, DownloadProgress())
         assert handle.read.call_count == 3 and handle.write.call_count == 3
-        assert json.loads(handle.write.call_args.args[0])["command"] == "select_mode"
+        assert json.loads(handle.write.call_args.args[0])["command"] == "upload_script"
     finally:
         release.set()
         await client.disconnect()

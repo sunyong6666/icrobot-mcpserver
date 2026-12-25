@@ -61,7 +61,7 @@ async def test_continuous_reports_do_not_reset_timeout(serial_link):
     client.read = AsyncMock(return_value=REPORT)
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(channel.upload(b"pass", 1, progress), timeout=0.03)
-    assert not progress.bytes_sent and channel.can_attempt_recovery
+    assert not progress.bytes_sent
 
 
 @pytest.mark.parametrize("reply,code", [
@@ -78,18 +78,17 @@ async def test_periodic_reports_cannot_hide_failed_or_conflicting_ack(serial_lin
     assert err.value.code == code and not progress.bytes_sent
 
 
-async def test_recovery_ignores_reports_but_waits_for_new_mode_and_upload(serial_link):
+async def test_recovery_ignores_reports_but_waits_for_new_upload(serial_link):
     client, channel, progress = serial_link
     await channel.open()
     client.read = AsyncMock(side_effect=[
-        TimeoutError(), REPORT + ACK, REPORT + b"[0]\r\n" + REPORT, REPORT, TimeoutError(), REPORT + ACK,
+        TimeoutError(), REPORT, REPORT + ACK,
     ])
     with pytest.raises(TimeoutError):
         await channel.upload(b"old", 1, progress)
-    assert await channel.recover(new_download=True)
     assert not progress.bytes_sent
     await channel.upload(b"new", 1, progress)
-    assert progress.bytes_sent == 3 and client.read.await_count == 6
+    assert progress.bytes_sent == 3 and client.read.await_count == 3
 
 
 @pytest.fixture
@@ -195,15 +194,13 @@ async def test_upload_ack_after_fragmented_reports_allows_direct_upload_after_id
     assert client.write.await_count == 3
 
 
-async def test_recovery_needs_old_reply_then_fresh_reports_and_upload_ack(timed_reports):
+async def test_retry_needs_only_fresh_reports_and_upload_ack(timed_reports):
     client, channel, progress, queue = timed_reports
     await channel.open()
     queue()
     with pytest.raises(TimeoutError):
         await channel.upload(b"old", 1, progress)
-    queue(*BURST, (0.25, REPORT), (0.01, ACK), *BURST, (0.25, REPORT))
-    assert await channel.recover(new_download=True)
-    assert channel.mode_via_telemetry and not progress.bytes_sent
-    queue((0.1, ACK))
+    queue(*BURST, (0.25, REPORT), (0.01, ACK))
+    assert not progress.bytes_sent
     await channel.upload(b"new", 1, progress)
-    assert progress.bytes_sent == 3 and client.write.await_count == 4
+    assert progress.bytes_sent == 3 and client.write.await_count == 3

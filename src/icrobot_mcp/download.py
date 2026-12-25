@@ -10,7 +10,6 @@ from .transfer import MAX_PROGRAM_BYTES, DownloadError, DownloadProgress, encode
 
 CHUNK_SIZE: Final = 500
 PACKET_TIMEOUT: Final = 5.0
-LATE_ACK_TIMEOUT: Final = 0.3
 
 
 def crc16(data: bytes) -> int:
@@ -51,8 +50,6 @@ class DownloadChannel:
         self.client = client
         self._mode_sent = False
         self._pending: asyncio.Future[bytes | None] | None = None
-        self._write_complete = False
-        self._ambiguous = False
 
     async def open(self) -> None:
         # 每条新连接独享一个通道。已切换模式的设备不会再响应重复的 CC 02。
@@ -63,33 +60,9 @@ class DownloadChannel:
         await self.client.write_gatt_char(WRITE_UUID, DOWNLOAD_MODE, response=True)
         self._mode_sent = True
 
-    @property
-    def can_attempt_recovery(self) -> bool:
-        """写入必须已完成；还在等待的唯一回执可在恢复时单独收取。"""
-        pending = self._pending
-        if pending is None or not self._write_complete or self._ambiguous:
-            return False
-        return not pending.done() or pending.result() in (b"\x00", b"\x01", b"\x02")
-
-    async def recover(self) -> bool:
-        """原连接只核对并清理旧包，不重发模式指令或程序。"""
-        pending = self._pending
-        if pending is None or not self.can_attempt_recovery or not self.client.is_connected:
-            return False
-        # FFF2 不带序号。仅等待一段静默时间无法证明旧回执不会在下一包到达。
-        if not pending.done():
-            await asyncio.wait({pending}, timeout=LATE_ACK_TIMEOUT)
-        if not pending.done():
-            return False
-        # 旧包保持绑定，先处理已入队的重复通知和断连回调。下一次下载从 BB 01 开始。
-        await asyncio.sleep(0)
-        if not self.can_attempt_recovery or not self.client.is_connected:
-            return False
-        self._write_complete = False
-        self._pending = None
-        return True
-
     async def upload(self, data: bytes, slot: int, progress: DownloadProgress) -> None:
+        # 先让已入队的旧通知在没有等待者时处理完。
+        await asyncio.sleep(0)
         progress.stage = DownloadStage.START
         await self.exchange(start_packet(slot, len(data)))
         progress.stage = DownloadStage.DATA
@@ -103,29 +76,24 @@ class DownloadChannel:
 
     def _notify(self, _sender: object, data: bytearray) -> None:
         # 不缓存空闲期间收到的通知，也不让重复通知提前确认下一包。
-        if self._pending is None:
-            return
-        if self._pending.done():
-            self._ambiguous = True
-        else:
+        if self._pending is not None and not self._pending.done():
             self._pending.set_result(bytes(data))
 
     def connection_lost(self) -> None:
-        self._ambiguous = True
         if self._pending is not None and not self._pending.done():
             self._pending.set_result(None)
 
     async def exchange(self, packet: bytes) -> None:
         if self._pending is not None:
-            raise DownloadError(ErrorCode.DISCONNECT_REQUIRED, "上次下载异常，请先恢复下载通道。")
+            raise DownloadError(ErrorCode.BUSY, "蓝牙仍在等待上一个包的回执。")
         # 有些固件会在 GATT 写入返回前就通知，必须先创建等待对象。
         self._pending = asyncio.get_running_loop().create_future()
-        self._write_complete = self._ambiguous = False
-        async with asyncio.timeout(PACKET_TIMEOUT):
-            await self.client.write_gatt_char(WRITE_UUID, packet, response=True)
-            self._write_complete = True
-            # 超时或取消仅结束本次请求，保留旧包的等待对象隔离迟到回执。
-            reply = await asyncio.shield(self._pending)
+        try:
+            async with asyncio.timeout(PACKET_TIMEOUT):
+                await self.client.write_gatt_char(WRITE_UUID, packet, response=True)
+                reply = await self._pending
+        finally:
+            self._pending = None
 
         if reply is None:
             raise DownloadError(ErrorCode.CONNECTION_LOST, "下载时蓝牙连接已断开。")
@@ -138,7 +106,6 @@ class DownloadChannel:
             raise DownloadError(ErrorCode.DOWNLOAD_INTERRUPTED, "下载时蓝牙状态异常，本次下载结果未确认。")
         # 仅接受完整的单字节通知，不能把多字节消息的首字节误当成成功。
         if reply == bytes([DeviceStatus.SUCCESS]):
-            self._pending = None
             return
         if reply == bytes([DeviceStatus.FAILED]):
             raise DownloadError(ErrorCode.DEVICE_DOWNLOAD_FAILED, "设备报告下载失败。", DeviceStatus.FAILED)
