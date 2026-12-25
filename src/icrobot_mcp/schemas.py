@@ -67,16 +67,16 @@ class DeviceSnapshot(TypedDict):
     transport: Transport
     state: ConnectionState
     state_changed_at: Annotated[str, Field(description="连接状态最近变化的 UTC 时间。")]
-    download_ready: Annotated[bool, Field(description="能否正常发起下载；串口会在写脚本前核对本次文件模式确认。")]
+    download_ready: Annotated[bool, Field(description="能否发起下载；串口模式确认或持续有效上报均可就绪，不表示上传成功。")]
     connected: Annotated[bool, Field(description="最近确认的连接状态。verifying 时保留原连接，状态待核实，不能写入。")]
     protocol_verified: Annotated[bool, Field(description="本次连接曾完整下载成功，不代表程序已运行。")]
     disconnect_reason: DisconnectReason | None
-    download_mode_sent: Annotated[bool, Field(description="已发送切换模式指令；仅串口等待模式回执。")]
+    download_mode_sent: Annotated[bool, Field(description="已发送切换模式指令，不代表设备已确认模式。")]
     download_state: DownloadState
     recovery_required: Annotated[bool, Field(description="下载通道未就绪，不表示断线或授权自动恢复。蓝牙下载超时后先询问程序是否仍在运行。")]
-    serial_retry_ready: Annotated[bool, Field(description="用户再次要求下载时，可直接调用 download_program；服务先在原串口重新确认文件模式，成功后才上传。")]
+    serial_retry_ready: Annotated[bool, Field(description="用户再次要求下载时，可直接调用 download_program；服务先检查原串口下载通道，就绪后才上传。")]
     serial_reopen_ready: NotRequired[Annotated[bool, Field(
-        description="仅串口：新下载传原 expected_device_id 时可重开并核对原端口一次，模式确认后才上传。")]]
+        description="仅串口：新下载传原 expected_device_id 时可重开并核对原端口一次，就绪后才上传。")]]
     last_download_error: ErrorCode | None
     last_download_stage: DownloadStage | None
 
@@ -128,7 +128,7 @@ class DisconnectResult(StatusResult, total=False):
 
 
 class DownloadResult(StatusResult, total=False):
-    serial_reply_diagnostic: Annotated[str, Field(description="串口状态行解析失败时的脱敏结构，仅用于排障，不能据此判断成功。")]
+    serial_reply_diagnostic: Annotated[str, Field(description="串口异常行的脱敏结构或上传超时的收包统计；仅用于排障，不代表下载成功。")]
     device_id: str
     transport: Transport
     slot: int

@@ -123,7 +123,7 @@ async def test_serial_initial_mode_timeout_closes_unconfirmed_port(manager):
     result = await manager.connect_serial("COM5", timeout=1)
     assert result["stage"] == "download_mode" and result["cleanup_complete"]
     assert result["error"]["code"] == "CONNECT_TIMEOUT"
-    assert "手动停止" in result["error"]["message"]
+    assert "未上传程序" in result["error"]["message"] and "手动停止" not in result["error"]["message"]
     assert not client.is_connected
     manager.backend.discover.assert_not_awaited()
 
@@ -151,6 +151,7 @@ async def test_serial_upload_timeout_preserves_port_and_consumes_late_reply(mana
     assert RootModel[DownloadResult](result).model_dump(mode="json") == result
     assert result["error"]["code"] == "DOWNLOAD_TIMEOUT" and "手动停止" in result["error"]["message"]
     assert result["stage"] == "upload" and result["device_status"] is None
+    assert result["serial_reply_diagnostic"] == "write_complete=true, rx_bytes=0, reports=0, pending_bytes=0"
     assert not result["reconnect_required"] and not result["bytes_sent"]
     assert result["device"]["connected"] and result["device"]["recovery_required"]
     assert result["device"]["last_download_error"] == "DOWNLOAD_TIMEOUT"

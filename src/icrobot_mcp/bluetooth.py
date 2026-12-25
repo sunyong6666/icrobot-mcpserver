@@ -118,9 +118,11 @@ class MockClient:
             raise RuntimeError("进入下载模式前需先订阅 FFF2。")
 
         if data == DOWNLOAD_MODE:
-            self._phase = "ready"
-            return  # 模式切换没有 FFF2 回执。
-        elif data.startswith(b"\xbb\x01") and self._phase == "ready":
+            if self._phase == "idle":
+                self._phase = "ready"
+            return  # 没有 FFF2 回执；重复切换也不能用来重置传输。
+        elif data.startswith(b"\xbb\x01") and self._phase != "idle":
+            # 已进入下载模式时，新程序的开始包建立新的传输，不续传旧程序。
             self._phase = "started"
         elif data.startswith(b"\xaa\x02") and self._phase in ("started", "receiving"):
             self._phase = "receiving"

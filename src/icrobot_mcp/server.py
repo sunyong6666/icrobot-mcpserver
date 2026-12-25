@@ -41,7 +41,8 @@ def create_server(manager: ConnectionManager, *, server_class=FastMCP):
             "每个新任务未指定坑位就用 slot=1，不因已有程序而换坑。用户明确要求保留旧程序却未指定可写坑位时先询问。同一任务重试沿用原定坑位。"
             "下载成功不代表程序已经运行。下载失败不是断线；超时后先查原设备，核对 instance_id，禁止自动重发。"
             "verifying 表示连接待核实，不扫描或写入。若机器人正在执行程序，请用户先手动停止。"
-            "串口每次上传都需要本次文件模式确认。用户再次要求下载且原串口 serial_retry_ready 或 serial_reopen_ready 为 true 时，"
+            "串口模式确认或持续有效上报均可就绪，按 download_ready 判断；只有独立上传回执才能确认成功。"
+            "用户再次要求下载且原串口 serial_retry_ready 或 serial_reopen_ready 为 true 时，"
             "用原 expected_device_id 调用一次 download_program；后者先重开原串口一次，不切换设备。"
             "蓝牙下载超时且仍在线时，先问机器人是否还在运行，提示手动停止，立即等待用户答复；不自动恢复或询问重连。"
             "用户在本次超时后确认已停止或未运行且要求重试或恢复，才用 recover_download 在原连接恢复。"
@@ -74,7 +75,7 @@ def create_server(manager: ConnectionManager, *, server_class=FastMCP):
 
     @server.tool(title="连接指定串口设备", annotations=change)
     async def connect_serial(port: PortName, timeout: ConnectTimeout = 15.0) -> RootModel[ConnectResult]:
-        """连接 list_serial_ports 返回的设备端口，自动切换到文件模式，等待设备确认后才就绪。"""
+        """连接 list_serial_ports 返回的串口设备，发送文件模式指令。收到模式确认或持续有效上报后可尝试下载。"""
         return RootModel[ConnectResult](await manager.connect_serial(port, timeout))
 
     @server.tool(title="自动连接设备（串口优先）", annotations=change)
@@ -86,7 +87,7 @@ def create_server(manager: ConnectionManager, *, server_class=FastMCP):
     async def connect_device(
         device_id: ScannedDeviceId, timeout: ConnectTimeout = 15.0,
     ) -> RootModel[ConnectResult]:
-        """连接扫描返回的 BLE 设备，订阅状态通知并自动发出切换下载模式指令。同时只允许一个连接。"""
+        """连接扫描返回的 BLE 设备。仅新建连接时订阅状态通知并发送一次下载模式指令，已连接则复用。同时只允许一个连接。"""
         return RootModel[ConnectResult](await manager.connect_device(device_id, timeout))
 
     @server.tool(
@@ -97,7 +98,7 @@ def create_server(manager: ConnectionManager, *, server_class=FastMCP):
         program: Program, slot: ProgramSlot = 1, timeout: DownloadTimeout = 30.0,
         expected_device_id: ExpectedDeviceId = None,
     ) -> RootModel[DownloadResult]:
-        """向当前设备下载程序，可能覆盖原程序。新任务未指定坑位就用 1 号，不能自行换坑。传 expected_device_id 防止错写。正常就绪或用户再次要求下载且原串口 serial_retry_ready 或 serial_reopen_ready 为 true 时调用一次。后者须指定原设备，服务重开原串口一次。串口确认文件模式后才上传，失败不自动重发。蓝牙下载超时仍在线时，先询问程序是否仍在运行，等待用户回复，不恢复或询问重连。"""
+        """向当前设备下载程序，可能覆盖原程序。新任务未指定坑位就用 1 号，不能自行换坑。传 expected_device_id 防止错写。正常就绪或用户再次要求下载且原串口 serial_retry_ready 或 serial_reopen_ready 为 true 时调用一次。后者须指定原设备，服务重开原串口一次。串口上传需独立成功回执，失败不自动重发。蓝牙下载超时仍在线时，先询问程序是否仍在运行，等待用户回复，不恢复或询问重连。"""
         return RootModel[DownloadResult](
             await manager.download_program(program, slot, timeout, expected_device_id))
 

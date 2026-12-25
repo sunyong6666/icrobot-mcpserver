@@ -49,14 +49,19 @@ class DownloadChannel:
 
     def __init__(self, client: Client):
         self.client = client
+        self._mode_sent = False
         self._pending: asyncio.Future[bytes | None] | None = None
         self._write_complete = False
         self._ambiguous = False
 
     async def open(self) -> None:
+        # 每条新连接独享一个通道。已切换模式的设备不会再响应重复的 CC 02。
+        if self._mode_sent:
+            return
         await self.client.start_notify(STATUS_UUID, self._notify)
         # 模式切换只有两个字节，无 CRC，也无需等 FFF2 通知。
         await self.client.write_gatt_char(WRITE_UUID, DOWNLOAD_MODE, response=True)
+        self._mode_sent = True
 
     @property
     def can_attempt_recovery(self) -> bool:
@@ -67,23 +72,20 @@ class DownloadChannel:
         return not pending.done() or pending.result() in (b"\x00", b"\x01", b"\x02")
 
     async def recover(self) -> bool:
-        """只恢复下载模式，不重发程序；旧包的回执无法确定时必须重连。"""
+        """原连接只核对并清理旧包，不重发模式指令或程序。"""
         pending = self._pending
         if pending is None or not self.can_attempt_recovery or not self.client.is_connected:
             return False
         # FFF2 不带序号。仅等待一段静默时间无法证明旧回执不会在下一包到达。
         if not pending.done():
             await asyncio.wait({pending}, timeout=LATE_ACK_TIMEOUT)
-        if not pending.done() or not self.can_attempt_recovery or not self.client.is_connected:
+        if not pending.done():
             return False
-
-        # 继续绑定旧包，切换模式期间的额外通知会使通道失效。写入中断也不能再次复用。
+        # 旧包保持绑定，先处理已入队的重复通知和断连回调。下一次下载从 BB 01 开始。
+        await asyncio.sleep(0)
+        if not self.can_attempt_recovery or not self.client.is_connected:
+            return False
         self._write_complete = False
-        async with asyncio.timeout(PACKET_TIMEOUT):
-            await self.client.write_gatt_char(WRITE_UUID, DOWNLOAD_MODE, response=True)
-            await asyncio.sleep(0)  # 让写入期间已入队的通知回调先交付旧包。
-        if self._ambiguous or not self.client.is_connected:
-            return False
         self._pending = None
         return True
 

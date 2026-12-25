@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -147,26 +149,21 @@ async def test_late_reply_is_consumed_before_new_mode_and_new_upload(failed_uplo
 
 
 @pytest.fixture
-async def one_shot_mode(monkeypatch):
-    """模拟上传后退出文件模式；重开串口也不改变机器人是否正在运行。"""
+async def serial_session(monkeypatch):
+    """记录真实命令顺序，允许模拟设备运行时拒绝上传或不回复。"""
     monkeypatch.setattr("icrobot_mcp.serial_transport.LATE_ACK_TIMEOUT", 0.05)
     commands = []
     original = SerialPort("COM3", "ICRobot", TARGET_VID)
 
     class Port(MockSerialClient):
-        mode_reply = b"[0]\r\n"
+        upload_reply = b"[0]\r\n"
 
         async def write(self, data):
+            await super().write(data)
             command = json.loads(data)
             commands.append(command)
-            if command == MODE:
-                self._reply = self.mode_reply
-                self._file_mode = self._reply == b"[0]\r\n"
-            elif self._file_mode:
-                await super().write(data)
-                self._file_mode = False
-            else:
-                self._reply = b"[0,0]\r\n"
+            if command["command"] == "upload_script":
+                self._reply = self.upload_reply
 
     def connect(device, callback, timeout):
         assert device == original
@@ -185,28 +182,43 @@ async def one_shot_mode(monkeypatch):
         await manager.close()
 
 
-async def test_consecutive_uploads_each_require_fresh_file_mode(one_shot_mode):
-    manager, commands, _ = one_shot_mode
-    expected = []
+async def test_success_keeps_same_serial_session_ready_after_idle(serial_session, monkeypatch):
+    manager, commands, _ = serial_session
+    expected = [MODE]
     for slot, script in [(1, "print('sun')"), (3, "print('moon')"), (5, "print('star')")]:
+        if slot == 5:
+            # 只推进串口通道的时钟，不影响事件循环和管理器的超时。
+            later = SimpleNamespace(monotonic=lambda: time.monotonic() + 3600)
+            monkeypatch.setattr("icrobot_mcp.serial_transport.time", later)
         result = await manager.download_program(script, slot=slot, expected_device_id=TARGET)
         assert result["ok"] and result["device_status"] == 0 and result["device_id"] == TARGET
-        expected.extend([MODE, {"command": "upload_script", "params": {"name": f"{slot}.py", "script": script}}])
+        expected.append({"command": "upload_script", "params": {"name": f"{slot}.py", "script": script}})
         assert commands == expected
 
 
-@pytest.mark.parametrize("reply,code", [(b"[1]\r\n", "DOWNLOAD_MODE_FAILED"), (b"", "DOWNLOAD_TIMEOUT")])
-async def test_running_after_success_blocks_upload_until_user_retries(one_shot_mode, reply, code):
-    manager, commands, port = one_shot_mode
+async def test_reconnect_to_same_port_requires_new_file_mode(serial_session):
+    manager, commands, _ = serial_session
     assert (await manager.download_program(FIRST["params"]["script"], expected_device_id=TARGET))["ok"]
-    port.mode_reply = reply
-    failed = await manager.download_program("never", timeout=1, expected_device_id=TARGET)
-    assert not failed["ok"] and failed["stage"] == "download_mode"
-    assert failed["error"]["code"] == code and failed["device_status"] is None
-    assert failed["bytes_sent"] == failed["packets_sent"] == 0
+    assert (await manager.disconnect_device(TARGET))["ok"]
+    connected = await manager.connect_auto()
+    assert connected["ok"] and not connected["device"]["protocol_verified"]
     assert commands == [MODE, FIRST, MODE]
 
-    port.mode_reply = b"[0]\r\n"
+
+@pytest.mark.parametrize("reply,code", [(b"[1]\r\n", "SERIAL_REJECTED"), (b"", "DOWNLOAD_TIMEOUT")])
+async def test_running_after_success_requires_new_upload_ack_and_user_retry(serial_session, reply, code):
+    manager, commands, port = serial_session
+    assert (await manager.download_program(FIRST["params"]["script"], expected_device_id=TARGET))["ok"]
+    port.upload_reply = reply
+    failed = await manager.download_program("never", timeout=1, expected_device_id=TARGET)
+    assert not failed["ok"] and failed["stage"] == "upload"
+    assert failed["error"]["code"] == code and failed["device_status"] is None
+    assert failed["bytes_sent"] == failed["packets_sent"] == 0
+    assert failed["device"]["connected"] and failed["device"]["serial_retry_ready"]
+    assert commands == [MODE, FIRST, {"command": "upload_script", "params": {"name": "1.py", "script": "never"}}]
+
+    port.upload_reply = b"[0]\r\n"
     retried = await manager.download_program("pass", slot=2, expected_device_id=TARGET)
     assert retried["ok"] and retried["device_status"] == 0
-    assert commands[3:] == [MODE, {"command": "upload_script", "params": {"name": "2.py", "script": "pass"}}]
+    assert (await manager.download_program(FIRST["params"]["script"], expected_device_id=TARGET))["ok"]
+    assert commands[3:] == [MODE, {"command": "upload_script", "params": {"name": "2.py", "script": "pass"}}, FIRST]

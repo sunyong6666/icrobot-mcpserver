@@ -367,7 +367,6 @@ class ConnectionManager:
             if isinstance(device, SerialPort):
                 client = self.serial_backend.client(device, disconnected, timeout)
                 channel = SerialDownloadChannel(client)
-                message = "串口已连接，设备已确认文件下载模式。"
             else:
                 client = self.backend.client(device, disconnected, timeout)
                 channel = DownloadChannel(client)
@@ -381,6 +380,9 @@ class ConnectionManager:
                     raise ConnectionError("切换下载模式时连接已断开。")
             self._channel = channel
             self._target = device
+            if isinstance(channel, SerialDownloadChannel):
+                message = ("串口已连接，收到持续上报，可尝试下载。"
+                           if channel.mode_via_telemetry else "串口已连接，设备已确认文件下载模式。")
             self._records[device_id]["download_mode_sent"] = True
             self._transition(device_id, ConnectionState.CONNECTED, connected=True)
             return ConnectResult(
@@ -404,8 +406,13 @@ class ConnectionManager:
             if serial and stage == ConnectionStage.DOWNLOAD_MODE and error[0] in (
                 ErrorCode.CONNECT_TIMEOUT, ErrorCode.DOWNLOAD_MODE_FAILED,
             ):
-                message = "串口文件模式确认超时。" if error[0] == ErrorCode.CONNECT_TIMEOUT else error[1]
-                error = (error[0], message + "未上传程序。若机器人正在运行程序，请先手动停止。", False)
+                if error[0] != ErrorCode.CONNECT_TIMEOUT:
+                    message = error[1] + "未上传程序。"
+                elif isinstance(channel, SerialDownloadChannel) and channel.waiting_for_power:
+                    message = "串口持续提示「等待1上电」，未上传程序。请确认机器人主机已开机并完成启动后重试。"
+                else:
+                    message = "串口等待下载就绪超时，未上传程序。请检查 USB 连接后重试。"
+                error = (error[0], message, False)
             return ConnectResult(**self._error(*error), stage=stage, cleanup_complete=cleaned,
                                  device=self._snapshot(device_id))
 
@@ -480,7 +487,7 @@ class ConnectionManager:
                         async with asyncio.timeout(5.0):
                             recovered = await channel.recover(new_download=True)
                         if not recovered or self._channel is not channel:
-                            raise DownloadError(ErrorCode.DISCONNECT_REQUIRED, "未能重新确认原串口文件模式。")
+                            raise DownloadError(ErrorCode.DISCONNECT_REQUIRED, "原串口下载通道未就绪。")
                     record["download_state"] = DownloadState.DOWNLOADING
                     await channel.upload(data, slot, progress)
                 record.update(download_state=DownloadState.SUCCEEDED, protocol_verified=True,
@@ -521,7 +528,10 @@ class ConnectionManager:
                     message += "写入结果未确认。"
                 if snapshot["state"] == ConnectionState.CONNECTED:
                     message += "串口仍打开。" if record["transport"] == Transport.SERIAL else "蓝牙仍在线。"
-                    if record["transport"] == Transport.SERIAL and error.code == ErrorCode.INVALID_STATUS:
+                    if record["transport"] == Transport.SERIAL and progress.stage == DownloadStage.DOWNLOAD_MODE:
+                        if error.code == ErrorCode.DOWNLOAD_TIMEOUT:
+                            message += "请检查 USB 连接后重试。"
+                    elif record["transport"] == Transport.SERIAL and error.code == ErrorCode.INVALID_STATUS:
                         if progress.stage == DownloadStage.UPLOAD:
                             message += "请先核对目标坑位，已写入则无需重发。"
                     elif snapshot["serial_retry_ready"]:
@@ -542,6 +552,11 @@ class ConnectionManager:
                         self._channel is channel and channel.can_attempt_recovery))
                 if isinstance(error, SerialReplyError):
                     result["serial_reply_diagnostic"] = error.diagnostic
+                elif (isinstance(channel, SerialDownloadChannel) and progress.stage == DownloadStage.UPLOAD
+                      and error.code == ErrorCode.DOWNLOAD_TIMEOUT):
+                    diagnostic = channel.upload_timeout_diagnostic
+                    if diagnostic is not None:
+                        result["serial_reply_diagnostic"] = diagnostic
                 return result
 
     async def recover_download(
@@ -593,10 +608,10 @@ class ConnectionManager:
             if record["state"] != ConnectionState.CONNECTED:
                 return self._reuse(device_id)
             if recovered and channel is self._channel:
-                record.update(download_state=DownloadState.IDLE, download_mode_sent=True)
-                logger.info("原连接恢复下载模式 instance=%s device=%s", self.instance_id, device_id)
-                message = ("原串口已重新确认文件模式，未发送程序。" if transport == Transport.SERIAL
-                           else "已在原蓝牙连接重新发出下载模式指令，未发送程序。")
+                record.update(download_state=DownloadState.IDLE)
+                logger.info("原连接恢复下载通道 instance=%s device=%s", self.instance_id, device_id)
+                message = ("原串口下载通道已就绪，未发送程序。" if transport == Transport.SERIAL
+                           else "原蓝牙下载通道已就绪，未重新切换模式或发送程序。")
                 return ConnectResult(mode=self.backend.mode, instance_id=self.instance_id, ok=True,
                                      already_connected=True, device=self._snapshot(device_id), message=message)
             if not allow_reconnect or original is None:

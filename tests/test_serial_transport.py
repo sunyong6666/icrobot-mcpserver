@@ -57,6 +57,38 @@ async def test_scan_filter_setup_and_release(driver):
     assert not client.is_connected
 
 
+async def test_buffered_late_mode_ack_is_discarded_before_upload(driver, monkeypatch):
+    _, _, handle = driver
+    monkeypatch.setattr(serial_transport, "REPORT_WINDOW", 0)
+    report = json.dumps([0] * 37).encode() + b"\r\n"
+    incoming = []
+
+    def write(raw):
+        if json.loads(raw)["command"] == "select_mode":
+            incoming.extend([report, report, report])
+        # 模拟上传没有回复，不能借用前一条命令的成功回执。
+        return len(raw)
+
+    handle.reset_input_buffer.side_effect = incoming.clear
+    handle.write.side_effect = write
+    handle.read.side_effect = lambda size: incoming.pop(0) if incoming else b""
+    backend = SerialBackend()
+    client = backend.client((await backend.discover())[0], Mock(), 15)
+    await client.connect()
+    try:
+        channel = SerialDownloadChannel(client)
+        await asyncio.wait_for(channel.open(), 1)
+        assert channel.mode_via_telemetry
+        incoming.append(b"[0]\r\n")
+        progress = DownloadProgress()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(channel.upload(b"pass", 1, progress), 0.2)
+        assert handle.write.call_count == handle.reset_input_buffer.call_count == 2
+        assert progress.bytes_sent == progress.packets_sent == 0
+    finally:
+        await client.disconnect()
+
+
 @pytest.mark.parametrize("attribute,value", [("vid", 0xFFFF), ("serial_number", "A2"), ("pid", 0)])
 async def test_open_rechecks_identity_before_sending_anything(driver, attribute, value):
     ports, constructor, _ = driver
@@ -226,14 +258,16 @@ async def test_bracketed_program_logs_are_not_replies(status):
     assert client.read.await_count == 2
 
 
-async def test_idle_connection_requires_new_mode_before_first_upload(monkeypatch):
+async def test_idle_connection_skips_new_mode_before_first_upload(monkeypatch):
     client = MockSerialClient(Mock())
     await client.connect()
     channel = SerialDownloadChannel(client)
-    await channel.open()
     client.write = AsyncMock(wraps=client.write)
-    monkeypatch.setattr(serial_transport, "MODE_FRESH_SECONDS", 0)
-    client._file_mode = False
+    clock = SimpleNamespace(now=0.0)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr(serial_transport, "time", clock)
+    await channel.open()
+    clock.now += 7.57
     await channel.upload(b"pass", 1, DownloadProgress())
     assert [json.loads(c.args[0])["command"] for c in client.write.await_args_list] == [
         "select_mode", "upload_script"]

@@ -8,7 +8,7 @@ import re
 import time
 from dataclasses import dataclass
 from threading import Event
-from typing import Callable, Final, Protocol
+from typing import Callable, Final, Literal, Protocol
 
 import serial
 from serial.tools import list_ports
@@ -22,12 +22,16 @@ BAUDRATE: Final = 115200
 REPLY_ENDING: Final = b"\r\n"
 MAX_REPLY_BYTES: Final = 8192
 LATE_ACK_TIMEOUT: Final = 0.3
-# 连接/恢复时刚收到的模式确认只给紧接着的一次上传使用，不跨任务缓存。
-MODE_FRESH_SECONDS: Final = 5.0
 MODE_TIMEOUT: Final = 5.0
 LOG_TAGS: Final = (b"[DEBUG]", b"[INFO]", b"[WARN]", b"[WARNING]", b"[ERROR]", b"[TRACE]")
 # 实机在文件模式下也会周期性上报 37 个整数。它不是任何命令的回执。
 TELEMETRY_FIELDS: Final = 37
+# 部分固件不回复 select_mode，但约每 100 ms 上报一次。要求多次读取且持续一段时间，
+# 让正常的模式回执优先，排除单批积压和零星数据。
+REPORT_WINDOW: Final = 0.6
+REPORT_MAX_GAP: Final = 0.35
+REPORT_MIN_BATCHES: Final = 3
+POWER_WAIT_LINE: Final = "等待1上电... 0".encode("utf-8")
 TAIL_TIMEOUT: Final = 0.1
 
 
@@ -63,10 +67,27 @@ class SerialDownloadChannel:
         self._lost = False
         self._pending: bytearray | None = None
         self._reply_consumed = False
-        self._mode_confirmed_at: float | None = None
+        self._file_mode_ready = False
+        self.mode_via_telemetry = False
+        self._rx_bytes = 0
+        self._reports = 0
+        self._power_wait_lines = 0
+
+    @property
+    def waiting_for_power(self) -> bool:
+        return self._power_wait_lines >= 3
+
+    @property
+    def upload_timeout_diagnostic(self) -> str | None:
+        """只统计完整写出后、等待本次回执期间的流量，不暴露传感器值和脚本。"""
+        if self._pending is None:
+            return None
+        return (f"write_complete=true, rx_bytes={self._rx_bytes}, "
+                f"reports={self._reports}, pending_bytes={len(self._pending)}")
 
     def connection_lost(self) -> None:
         self._lost = True
+        self._file_mode_ready = False
 
     @property
     def can_attempt_recovery(self) -> bool:
@@ -78,7 +99,7 @@ class SerialDownloadChannel:
         return not self.can_attempt_recovery or bool(self._pending)
 
     async def recover(self, *, new_download: bool = False) -> bool:
-        """隔离旧行，重新确认文件模式。只有新下载请求可在旧命令完全无响应后重新同步。"""
+        """隔离旧行，重新准备下载。只有新下载请求可在旧命令完全无响应后重新同步。"""
         if not self.can_attempt_recovery or not self.client.is_connected:
             return False
         try:
@@ -105,7 +126,7 @@ class SerialDownloadChannel:
                         return False
                 else:
                     return False
-            self._mode_confirmed_at = time.monotonic()
+            self._file_mode_ready = True
         except TimeoutError:
             return False
         except DownloadError as exc:
@@ -119,23 +140,26 @@ class SerialDownloadChannel:
 
     async def open(self) -> None:
         await self._exchange("select_mode", {"mode": "file"})
-        self._mode_confirmed_at = time.monotonic()
+        self._file_mode_ready = True
 
     async def upload(self, data: bytes, slot: int, progress: DownloadProgress) -> None:
         if self.can_attempt_recovery:
             raise DownloadError(ErrorCode.RECOVERY_REQUIRED, "请先恢复上次失败的串口下载通道。")
-        # 串口一直打开并不保证设备一直在文件模式。不能用上次上传的成功当作新模式确认。
-        if self._mode_confirmed_at is None or time.monotonic() - self._mode_confirmed_at >= MODE_FRESH_SECONDS:
+        # 已就绪的连接不会随等待时间过期，包括首次上传前的等待。
+        if not self._file_mode_ready:
             progress.stage = DownloadStage.DOWNLOAD_MODE
             async with asyncio.timeout(MODE_TIMEOUT):
                 await self.open()
         progress.stage = DownloadStage.UPLOAD
         await self._exchange("upload_script", {"name": f"{slot}.py", "script": data.decode("utf-8")})
+        self._file_mode_ready = True
         progress.bytes_sent = len(data)
         progress.packets_sent = 1
 
     async def _exchange(self, command: str, params: dict[str, str], *, recovering: bool = False) -> None:
-        self._mode_confirmed_at = None
+        # 仅在握手、恢复或本次上传成功后复用；超时、拒绝或取消不能沿用旧状态。
+        self._file_mode_ready = False
+        self.mode_via_telemetry = False
         if self._lost or not self.client.is_connected:
             raise DownloadError(ErrorCode.CONNECTION_LOST, "串口未连接。")
         if self._pending is not None:
@@ -144,16 +168,20 @@ class SerialDownloadChannel:
         # 脚本中的换行由 JSON 转义，整条命令只有末尾一个实际的 LF。
         raw = json.dumps({"command": command, "params": params}, ensure_ascii=False, separators=(",", ":"))
         await self.client.write(raw.encode("utf-8") + b"\n")
+        self._rx_bytes = self._reports = self._power_wait_lines = 0
         buffer = bytearray()
         # 只有写入完整、仍在等旧回执时才能尝试原地恢复。恢复过程本身中断则不再复用。
         if not recovering:
             self._pending = buffer
         try:
-            status = await self._read_reply(buffer, strict=recovering)
+            status = await self._read_reply(buffer, strict=recovering, allow_reports=command == "select_mode")
         except DownloadError:
             self._pending = None
             raise
         self._pending = None
+        if command == "select_mode" and status is None:
+            self.mode_via_telemetry = True
+            return
         if status == 0:
             return
         self._reply_consumed = not recovering and not buffer.strip()
@@ -161,7 +189,12 @@ class SerialDownloadChannel:
             raise DownloadError(ErrorCode.DOWNLOAD_MODE_FAILED, "串口设备拒绝切换到文件模式。")
         raise DownloadError(ErrorCode.SERIAL_REJECTED, "串口设备未确认上传成功。")
 
-    async def _read_reply(self, buffer: bytearray, *, strict: bool) -> int:
+    async def _read_reply(
+        self, buffer: bytearray, *, strict: bool, allow_reports: bool = False,
+    ) -> int | None:
+        """只有本次 select_mode 可凭持续上报返回 None；其他命令和迟到回执必须有状态码。"""
+        first_report = last_report = 0.0
+        batches = 0
         while not self._lost and self.client.is_connected:
             chunk = await self.client.read()
             if self._lost or not self.client.is_connected:
@@ -169,10 +202,14 @@ class SerialDownloadChannel:
             if not chunk:
                 await asyncio.sleep(0.01)
                 continue
+            self._rx_bytes += len(chunk)
             buffer.extend(chunk)
+            saw_report = False
             while (end := buffer.find(REPLY_ENDING)) != -1:
                 line = bytes(buffer[:end])
                 del buffer[:end + len(REPLY_ENDING)]
+                if allow_reports:
+                    self._power_wait_lines = self._power_wait_lines + 1 if line == POWER_WAIT_LINE else 0
                 try:
                     status = _status(line)
                 except DownloadError:
@@ -181,6 +218,10 @@ class SerialDownloadChannel:
                     self._reply_consumed = not strict and not buffer.strip()
                     raise
                 if status is None:
+                    continue
+                if status == "report":
+                    self._reports += 1
+                    saw_report = True
                     continue
                 if status != 0 and not strict:
                     # 保留明确拒绝及尾部数据；若尾部还有状态，不能直接复用这条通道。
@@ -199,11 +240,21 @@ class SerialDownloadChannel:
                     tail = bytes(buffer[:tail_end])
                     del buffer[:tail_end + len(REPLY_ENDING)]
                     extra = _status(tail)
-                    if extra is not None and (strict or extra != status):
+                    if isinstance(extra, int) and (strict or extra != status):
                         raise DownloadError(ErrorCode.INVALID_STATUS, "串口收到多条状态，无法确认回执归属。")
                 return status
             if len(buffer) > MAX_REPLY_BYTES:
                 raise DownloadError(ErrorCode.INVALID_STATUS, "串口回执过长或缺少 CRLF。")
+            # 先解析完本批所有行；后面还有半行时，不能略过可能的失败状态。
+            if allow_reports and saw_report:
+                now = time.monotonic()
+                if not batches or now - last_report > REPORT_MAX_GAP:
+                    first_report = now
+                    batches = 0
+                last_report = now
+                batches += 1
+                if not buffer and batches >= REPORT_MIN_BATCHES and now - first_report >= REPORT_WINDOW:
+                    return None
             # 即使驱动源源不断给出周期上报，也要让外层下载超时有机会生效。
             await asyncio.sleep(0)
         raise DownloadError(ErrorCode.CONNECTION_LOST, "等待回执时串口已断开。")
@@ -219,6 +270,7 @@ class SerialDownloadChannel:
                         raise DownloadError(ErrorCode.INVALID_STATUS, "串口回执过长或缺少 CRLF。")
                     chunk = await self.client.read()
                     if chunk:
+                        self._rx_bytes += len(chunk)
                         buffer.extend(chunk)
                     else:
                         await asyncio.sleep(0.005)
@@ -233,8 +285,8 @@ def _log_fragment(fragment: bytes) -> bool:
     )
 
 
-def _status(line: bytes) -> int | None:
-    """只解析完整的 [数字] 或 {[数字]}。日志里出现的 [0] 不是回执。"""
+def _status(line: bytes) -> int | Literal["report"] | None:
+    """区分单个整数状态、完整周期上报及其他日志；日志里的 [0] 不是回执。"""
     line = line.strip(b" \t")
     wrapped = line.startswith(b"{") and line.endswith(b"}")
     if wrapped:
@@ -252,7 +304,7 @@ def _status(line: bytes) -> int | None:
     if not wrapped and line.count(b",") == TELEMETRY_FIELDS - 1 and line.endswith(b"]"):
         fields = line[1:-1].split(b",")
         if all(re.fullmatch(rb"[ \t]*-?[0-9]+[ \t]*", field) for field in fields):
-            return None
+            return "report"
     # 只认单个整数，排除 JSON 的 false、0.0、-0 及额外换行等伪回执。
     match = re.fullmatch(rb"\[[ \t]*(0|-?[1-9][0-9]{0,9})[ \t]*\]", line)
     if match is None:
@@ -435,7 +487,6 @@ class MockSerialClient:
             self._file_mode = True
             self._reply = b"[0]\r\n"
         elif self._file_mode and payload.get("command") == "upload_script":
-            self._file_mode = False
             self._reply = b"{[0]}\r\n"
         else:
             raise ValueError("模拟串口收到无效指令或指令顺序错误。")

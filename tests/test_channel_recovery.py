@@ -26,7 +26,7 @@ async def link(monkeypatch):
 
 
 @pytest.mark.parametrize("reply", [b"\x01", b"\x02"])
-async def test_device_error_can_reset_mode_once_without_resubscribe_or_upload(link, reply):
+async def test_device_error_recovers_without_mode_write_resubscribe_or_upload(link, reply):
     channel, client = link
     emit = client.emit_status
     client.emit_status = lambda _: emit(reply)
@@ -35,7 +35,7 @@ async def test_device_error_can_reset_mode_once_without_resubscribe_or_upload(li
     assert await channel.recover()
     assert not await channel.recover()
     assert [call.args for call in client.write_gatt_char.await_args_list] == [
-        (WRITE_UUID, DOWNLOAD_MODE), (WRITE_UUID, start_packet(1, 4)), (WRITE_UUID, DOWNLOAD_MODE)]
+        (WRITE_UUID, DOWNLOAD_MODE), (WRITE_UUID, start_packet(1, 4))]
     client.start_notify.assert_awaited_once()
     client.emit_status = emit
     progress = DownloadProgress()
@@ -63,7 +63,7 @@ async def test_consumes_late_ack_before_recovery_never_as_next_ack(link, delay):
     # 下一次开始包没有自己的通知，不能进入数据包阶段。
     with pytest.raises(TimeoutError):
         await channel.upload(b"new", 2, DownloadProgress())
-    assert client.write_gatt_char.await_count == 4
+    assert client.write_gatt_char.await_count == 3
     assert client.write_gatt_char.await_args.args[1] == start_packet(2, 3)
 
 
@@ -79,18 +79,15 @@ async def test_uncertain_ack_cannot_restore_original_link(link, replies):
     assert client.write_gatt_char.await_count == 2
 
 
-async def test_callback_queued_during_mode_write_prevents_recovery(link):
+async def test_queued_duplicate_ack_prevents_local_recovery(link):
     channel, client = link
     emit = await missing_ack(channel, client)
     emit(b"\x00")
 
-    async def mode(*args, **kwargs):
-        asyncio.get_running_loop().call_soon(emit, b"\x00")
-
-    client.write_gatt_char.side_effect = mode
+    asyncio.get_running_loop().call_soon(emit, b"\x00")
     assert not await channel.recover()
     assert not await channel.recover()
-    assert client.write_gatt_char.await_count == 3
+    assert client.write_gatt_char.await_count == 2
 
 
 @pytest.mark.parametrize("stall", [False, True])
@@ -120,12 +117,16 @@ async def test_disconnect_while_collecting_old_ack(link):
     assert client.write_gatt_char.await_count == 2
 
 
-async def test_failed_mode_write_requires_reconnect(link):
+async def test_repeated_open_does_not_write_mode_again_or_clear_old_packet(link):
     channel, client = link
+    await channel.open()
+    client.start_notify.assert_awaited_once()
+    client.write_gatt_char.assert_awaited_once_with(WRITE_UUID, DOWNLOAD_MODE, response=True)
     emit = await missing_ack(channel, client)
+    await channel.open()
+    with pytest.raises(DownloadError):
+        await channel.upload(b"new", 2, DownloadProgress())
     emit(b"\x02")
-    client.write_gatt_char.side_effect = OSError("mode failed")
-    with pytest.raises(OSError):
-        await channel.recover()
-    assert not await channel.recover()
-    assert client.write_gatt_char.await_count == 3
+    assert await channel.recover()
+    client.start_notify.assert_awaited_once()
+    assert client.write_gatt_char.await_count == 2
